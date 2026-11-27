@@ -119,17 +119,13 @@ impl<'a> Element for Label<'a> {
     fn show(&mut self, ui: &mut Ui, origin: Point) {
         if let Some(g) = &self.galley {
             let color = self.resolved_color(ui.ctx());
-            // egui lays text out by the line box (ascent + descent), which
-            // leaves CJK glyphs sitting high inside a centred row. Shift the
-            // draw so the *ink* is centred in the box the layout reserved —
-            // every parent then centres the text optically for free.
+            // The bundled font's vertical metrics are corrected at load
+            // (`crate::client::ui::font`), so the line box is centred on the
+            // glyph ink: drawing the galley at the top of the box the layout
+            // reserved is already optically centred for every parent. No
+            // per-widget ink offset needed.
             let ink = g.mesh_bounds;
-            let dy = if ink.is_finite() {
-                g.size().y * 0.5 - ink.center().y
-            } else {
-                0.0
-            };
-            let pos = Pos2::new(origin.x, origin.y + dy);
+            let pos = Pos2::new(origin.x, origin.y);
 
             if self.shadow {
                 let shadow = theme::rgba(0, 0, 0, 160);

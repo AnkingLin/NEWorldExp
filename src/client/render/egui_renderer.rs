@@ -4,16 +4,7 @@
 //! [`egui_wgpu::Renderer`] so that [`crate::app::App`] can build immediate-mode
 //! UI panels (HUD, inventory, menus) and composite them on top of the 3-D world.
 
-use std::sync::Arc;
-
 use egui_wgpu::ScreenDescriptor;
-
-/// Bundled font with broad Unicode coverage (incl. CJK). egui's default
-/// fonts cover Latin only, so without this swap the localised menu strings
-/// rendered as missing-glyph boxes. Same TTF the glyphon HUD uses, kept
-/// in-binary via `include_bytes!` so the runtime doesn't depend on the
-/// file's presence on disk.
-const UNICODE_FONT_BYTES: &[u8] = include_bytes!("../../../assets/fonts/unicode.ttf");
 
 /// Wgpu `RenderPass` lifetime-forget helper.
 ///
@@ -68,7 +59,10 @@ impl EguiRenderer {
         // this initial call only affects the very first pre-config-load
         // frame.
         crate::client::ui::theme::apply(&context, false);
-        install_unicode_font(&context);
+        // Install the game's sole font (Source Han Sans CN) with corrected
+        // vertical metrics so egui's default line-box centring lands on the
+        // real glyph ink — see `crate::client::ui::font`.
+        crate::client::ui::font::install(&context);
 
         let state = egui_winit::State::new(
             context.clone(),
@@ -259,27 +253,4 @@ impl EguiRenderer {
     ) -> egui::TextureId {
         self.renderer.register_native_texture(device, view, filter)
     }
-}
-
-/// Install `assets/fonts/unicode.ttf` as the sole font for both the
-/// proportional and monospace families. We disable egui's `default_fonts`
-/// feature in `Cargo.toml`, so `FontDefinitions::default()` returns an
-/// empty set with the family vecs populated; we just push our font into
-/// each. The bundled TTF is broad-coverage (CJK, Latin, common
-/// punctuation), so dropping the upstream Hack / Ubuntu Light / Noto Emoji
-/// fallbacks costs nothing visible in our menus.
-fn install_unicode_font(ctx: &egui::Context) {
-    let mut fonts = egui::FontDefinitions::default();
-    fonts.font_data.insert(
-        "neworld_unicode".to_owned(),
-        Arc::new(egui::FontData::from_static(UNICODE_FONT_BYTES)),
-    );
-    for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
-        fonts
-            .families
-            .entry(family)
-            .or_default()
-            .insert(0, "neworld_unicode".to_owned());
-    }
-    ctx.set_fonts(fonts);
 }

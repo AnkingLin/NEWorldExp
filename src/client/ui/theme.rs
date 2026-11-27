@@ -512,11 +512,16 @@ pub fn text_with_shadow(
 // Optical text placement
 // ---------------------------------------------------------------------------
 //
-// egui anchors text by the *line box*, which includes the font's ascent and
-// descent padding. The bundled CJK font reserves much more descent than the
-// glyphs actually use, so text anchored `CENTER_CENTER` sits visibly high
-// inside a control (measured at ~4.5 px in a 44 px button). These helpers
-// anchor on `Galley::mesh_bounds` — the real ink rectangle — instead.
+// The bundled font's vertical metrics are corrected when the font is loaded
+// (see `crate::client::ui::font`), so egui's own line-box centring already
+// lands on the real glyph ink — native labels, tooltips, text fields and HUD
+// text are all vertically centred without per-widget adjustments.
+//
+// These helpers are for custom-painted single-line controls that want the
+// next step up from line-box centring: they anchor on `Galley::mesh_bounds`
+// (the *ink* rectangle), so two labels with different glyph coverage — one
+// with a descender, one without — both read as visually centred in their
+// button instead of sharing a baseline-driven line box.
 
 /// Paint `text` so the *ink* is centred on `center` (both axes).
 pub fn text_ink_centered(

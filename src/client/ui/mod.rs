@@ -25,6 +25,7 @@ use egui::Context;
 
 use layout::{Constraint, Element, Point};
 
+pub mod font;
 pub mod layout;
 pub mod theme;
 pub mod widgets;
