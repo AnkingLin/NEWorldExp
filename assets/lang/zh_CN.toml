@@ -54,6 +54,17 @@
 "NEWorld.pause.continue" = "继续游戏"
 "NEWorld.pause.back" = "返回主菜单"
 
+"NEWorld.inventory.title" = "物品栏"
+"NEWorld.inventory.creative_title" = "创造模式物品栏"
+"NEWorld.inventory.tab.all" = "全部"
+"NEWorld.inventory.tab.building" = "建筑"
+"NEWorld.inventory.tab.natural" = "自然"
+"NEWorld.inventory.tab.decoration" = "装饰"
+"NEWorld.inventory.tab.functional" = "功能"
+"NEWorld.inventory.tab.misc" = "杂项"
+"NEWorld.inventory.creative.hint" = "左键取一整组 · 右键取一个 · Shift+左键直接放入背包"
+"NEWorld.inventory.creative.empty" = "该分类下暂无方块"
+
 "NEWorld.create.caption" = "新建世界"
 "NEWorld.create.inputname" = "输入世界名称"
 "NEWorld.create.ok" = "确定"

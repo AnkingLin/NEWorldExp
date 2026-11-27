@@ -7,6 +7,17 @@
 //!   * Right click — split: pick up half of the slot's stack, or drop one
 //!     item into the slot if the cursor already holds something.
 //!
+//! In **creative mode** the window additionally grows a Minecraft-style
+//! item catalogue above the player's own rows: one tab per
+//! [`CreativeCategory`] plus an aggregate "all" tab, each a scrollable grid
+//! of every registered block in that group. Catalogue entries are painted
+//! straight from the block registry every frame — picking one doesn't
+//! remove it — so every item is an infinite source:
+//!   * Left click — take a full stack (`ItemStack::MAX_COUNT`) on the cursor.
+//!   * Right click — take a single item.
+//!   * Shift + left click — send a full stack directly to the player's
+//!     inventory / hotbar.
+//!
 //! The hotbar (row 3) is always drawn at the bottom of the screen, with the
 //! currently-held slot highlighted. When the full inventory is closed,
 //! mouse-wheel and Z/X cycle the held slot — that's wired in
@@ -16,11 +27,14 @@
 //! `egui::TextureId`s sourced from the block-diffuse atlas (built once at
 //! startup by `EguiRenderer::register_native_textures`).
 
+use std::sync::{Arc, Mutex};
+
 use egui::{Align2, Color32, Context, FontId, Pos2, Rect, Sense, Stroke, TextureId, Ui, vec2};
 
 use crate::client::blocks::BlockRenderRegistry;
-use crate::core::blocks::{BlockId, BlockRegistry};
-use crate::core::game::player::Player;
+use crate::core::blocks::{BlockId, BlockRegistry, CreativeCategory};
+use crate::core::game::player::{GameMode, Player};
+use crate::globalization::I18n;
 use crate::items::ItemStack;
 
 /// Slot size in pixels. The C++ original used 32×32; 40 px scales the
@@ -31,6 +45,26 @@ const SLOT_SIZE: f32 = 40.0;
 const SLOT_GAP: f32 = 4.0;
 /// Padding inside the hotbar's rounded backing strip.
 const HOTBAR_PAD: f32 = 6.0;
+/// Catalog columns per row in the creative palette (matches the hotbar width).
+const CREATIVE_COLS: usize = 10;
+/// Maximum catalog rows visible before the palette scrolls. The actual row
+/// count is shrunk on small viewports so the inventory window never spills
+/// off-screen (see [`creative_palette_rows`]).
+const CREATIVE_MAX_ROWS: usize = 4;
+/// Gap between catalog slots — tighter than the hotbar so a full palette
+/// fits inside the inventory window.
+const CREATIVE_SLOT_GAP: f32 = 2.0;
+/// Viewport height (egui points) below which the creative window drops the
+/// player's three storage rows so the catalogue still fits on screen. Row 3
+/// (the hotbar) is always kept — it's where placed items come from.
+const CREATIVE_COMPACT_BELOW: f32 = 430.0;
+/// Height (egui points) the full creative window spends on everything except
+/// the catalogue: window chrome, tabs, the three storage rows, the hotbar
+/// row and the hint line. Conservative so the palette never pushes the
+/// window past the viewport.
+const CREATIVE_FULL_CHROME: f32 = 377.0;
+/// Same, for the compact layout (no storage rows).
+const CREATIVE_COMPACT_CHROME: f32 = 215.0;
 
 /// Inventory state — `open` flag plus the cursor's currently-held stack.
 #[derive(Default)]
@@ -39,6 +73,147 @@ pub struct Inventory {
     /// What the cursor is currently dragging. Empty when no transfer is in
     /// progress. Drawn under the cursor while non-empty.
     held: ItemStack,
+    /// Creative-only: which catalogue tab is showing. Reset to [`CreativeTab::All`]
+    /// whenever the player is back in survival, where the catalogue is hidden.
+    creative_tab: CreativeTab,
+}
+
+/// One tab of the creative catalogue: the aggregate "all" tab plus one tab
+/// per [`CreativeCategory`]. Mirrors Minecraft's creative-inventory strip.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
+enum CreativeTab {
+    /// Every registered block, unfiltered.
+    #[default]
+    All,
+    /// Blocks tagged with a specific [`CreativeCategory`].
+    Category(CreativeCategory),
+}
+
+impl CreativeTab {
+    /// Tabs in display order (the aggregate tab first, then the category
+    /// tabs in [`CreativeCategory::ALL`] order).
+    const ALL: [Self; 6] = [
+        Self::All,
+        Self::Category(CreativeCategory::Building),
+        Self::Category(CreativeCategory::Natural),
+        Self::Category(CreativeCategory::Decoration),
+        Self::Category(CreativeCategory::Functional),
+        Self::Category(CreativeCategory::Miscellaneous),
+    ];
+
+    /// Category this tab shows (or `None` for the aggregate tab).
+    const fn category(self) -> Option<CreativeCategory> {
+        match self {
+            Self::All => None,
+            Self::Category(category) => Some(category),
+        }
+    }
+
+    /// True iff a block in `category` belongs on this tab.
+    fn includes(self, category: CreativeCategory) -> bool {
+        match self {
+            Self::All => true,
+            Self::Category(mine) => mine == category,
+        }
+    }
+
+    /// True when the tab would show at least one block. `All` is always
+    /// shown; empty category tabs are hidden so mod-less registries don't
+    /// grow a row of dead tabs.
+    fn available(self, registry: &BlockRegistry) -> bool {
+        match self.category() {
+            None => true,
+            Some(category) => registry
+                .entries()
+                .iter()
+                .skip(1)
+                .any(|info| info.creative_category == category),
+        }
+    }
+
+    /// i18n key for the tab label.
+    const fn i18n_key(self) -> &'static str {
+        match self {
+            Self::All => "NEWorld.inventory.tab.all",
+            Self::Category(CreativeCategory::Building) => "NEWorld.inventory.tab.building",
+            Self::Category(CreativeCategory::Natural) => "NEWorld.inventory.tab.natural",
+            Self::Category(CreativeCategory::Decoration) => "NEWorld.inventory.tab.decoration",
+            Self::Category(CreativeCategory::Functional) => "NEWorld.inventory.tab.functional",
+            Self::Category(CreativeCategory::Miscellaneous) => "NEWorld.inventory.tab.misc",
+        }
+    }
+
+    /// English label used when the language table has no (or an empty)
+    /// translation for [`Self::i18n_key`].
+    const fn fallback_label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Category(CreativeCategory::Building) => "Building",
+            Self::Category(CreativeCategory::Natural) => "Natural",
+            Self::Category(CreativeCategory::Decoration) => "Decoration",
+            Self::Category(CreativeCategory::Functional) => "Functional",
+            Self::Category(CreativeCategory::Miscellaneous) => "Misc",
+        }
+    }
+}
+
+/// Blocks shown in the creative catalogue for `tab`, sorted by display name
+/// (ties broken by numeric id for a stable order). The reserved empty slot at
+/// id 0 is always omitted.
+///
+/// The list is rebuilt from the registry every frame: nothing is ever
+/// consumed, which is what makes every catalogue entry an infinite source.
+fn creative_catalog(registry: &BlockRegistry, tab: CreativeTab) -> Vec<BlockId> {
+    let mut ids: Vec<BlockId> = registry
+        .entries()
+        .iter()
+        .enumerate()
+        .skip(1)
+        .filter(|(_, info)| tab.includes(info.creative_category))
+        .map(|(index, _)| BlockId::new(u16::try_from(index).expect("block id fits in u16")))
+        .collect();
+    ids.sort_by(|a, b| {
+        let left = &registry.get(*a).display_name;
+        let right = &registry.get(*b).display_name;
+        left.cmp(right).then_with(|| a.get().cmp(&b.get()))
+    });
+    ids
+}
+
+/// Number of visible catalog rows that fit on the current viewport.
+///
+/// The inventory window already spends most of its height on the tabs, the
+/// player's storage rows, the hotbar and the hint line. `chrome` approximates
+/// that fixed part in egui points; whatever is left sizes the palette,
+/// clamped to at least one row so the grid is still usable on tiny windows
+/// and to [`CREATIVE_MAX_ROWS`] so it doesn't dwarf the player rows on large
+/// ones.
+fn creative_palette_rows(content_height: f32, compact: bool) -> usize {
+    let stride = SLOT_SIZE + CREATIVE_SLOT_GAP;
+    let chrome = if compact {
+        CREATIVE_COMPACT_CHROME
+    } else {
+        CREATIVE_FULL_CHROME
+    };
+    // n rows are `n * SLOT_SIZE + (n - 1) * GAP = n * stride - GAP` tall.
+    let budget = (content_height - chrome + CREATIVE_SLOT_GAP).max(SLOT_SIZE);
+    let rows = (budget / stride).floor() as usize;
+    rows.clamp(1, CREATIVE_MAX_ROWS)
+}
+
+/// Look up a translation, falling back to the supplied English string when
+/// the language table has no entry (mirrors the menus' "blank caption"
+/// tolerance but keeps the inventory readable on incomplete tables).
+fn translate_or(i18n: &Arc<Mutex<I18n>>, key: &str, fallback: &str) -> String {
+    let value = i18n
+        .lock()
+        .map(|table| table.get(key).to_owned())
+        .unwrap_or_default();
+    if value.is_empty() {
+        fallback.to_owned()
+    } else {
+        value
+    }
 }
 
 impl Inventory {
@@ -52,11 +227,12 @@ impl Inventory {
         registry: &BlockRegistry,
         render_registry: &BlockRenderRegistry,
         block_icons: &[TextureId],
+        i18n: &Arc<Mutex<I18n>>,
     ) {
         self.render_hotbar(ctx, player, registry, render_registry, block_icons);
 
         if self.open {
-            self.render_full(ctx, player, registry, render_registry, block_icons);
+            self.render_full(ctx, player, registry, render_registry, block_icons, i18n);
         }
         // If the inventory is closed while `self.held` is non-empty, the
         // stack stays cached on the cursor and reappears the next time the
@@ -142,8 +318,10 @@ impl Inventory {
     }
 
     /// Centered window with the upper 3 rows of the inventory plus the hotbar
-    /// at the bottom. Each slot is interactable with the mouse.
+    /// at the bottom. In creative mode a categorised item catalogue is drawn
+    /// above the player's rows. Each slot is interactable with the mouse.
     #[allow(clippy::too_many_lines)] // single-screen UI; splitting hurts more than it helps
+    #[allow(clippy::too_many_arguments)] // mirrors `render`; grouping hurts more
     fn render_full(
         &mut self,
         ctx: &Context,
@@ -151,7 +329,23 @@ impl Inventory {
         registry: &BlockRegistry,
         render_registry: &BlockRenderRegistry,
         block_icons: &[TextureId],
+        i18n: &Arc<Mutex<I18n>>,
     ) {
+        let creative = player.game_mode() == GameMode::Creative;
+        if !creative {
+            // Forget the last creative tab so re-entering creative mode
+            // starts on the aggregate tab again.
+            self.creative_tab = CreativeTab::All;
+        }
+        // Tight viewports (big UI scale on a small window) drop the three
+        // storage rows in creative mode so the catalogue still fits; the
+        // hotbar row and shift-click quick-move keep the inventory usable.
+        let compact_creative = creative && ctx.content_rect().height() < CREATIVE_COMPACT_BELOW;
+        let title = if creative {
+            translate_or(i18n, "NEWorld.inventory.creative_title", "Creative Inventory")
+        } else {
+            translate_or(i18n, "NEWorld.inventory.title", "Inventory")
+        };
         // Background dimmer behind the window so the world is muted.
         egui::Area::new("inv_dim".into())
             .anchor(Align2::LEFT_TOP, vec2(0.0, 0.0))
@@ -193,34 +387,51 @@ impl Inventory {
                 },
             });
 
-        egui::Window::new("Inventory")
+        egui::Window::new(title)
+            .id(egui::Id::new("inventory_window"))
             .collapsible(false)
             .resizable(false)
             .anchor(Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .frame(frame)
             .show(ctx, |ui| {
                 ui.spacing_mut().item_spacing.y = 6.0;
-                // Rows 0..3 in inventory order (top to bottom). The hotbar
-                // is row 3 in the player's storage; we render it last with a
-                // visual separator.
-                for row in 0..3 {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 2.0;
-                        for col in 0..10 {
-                            self.handle_slot(
-                                ui,
-                                player,
-                                registry,
-                                render_registry,
-                                block_icons,
-                                row,
-                                col,
-                            );
-                        }
-                    });
-                    ui.add_space(2.0);
+                if creative {
+                    // Infinite catalogue first (MC-style tabs + palette),
+                    // then the player's own storage underneath.
+                    self.render_creative_section(
+                        ui,
+                        player,
+                        registry,
+                        render_registry,
+                        block_icons,
+                        i18n,
+                        compact_creative,
+                    );
+                    ui.separator();
                 }
-                ui.separator();
+                if !compact_creative {
+                    // Rows 0..3 in inventory order (top to bottom). The
+                    // hotbar is row 3 in the player's storage; we render it
+                    // last with a visual separator.
+                    for row in 0..3 {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            for col in 0..10 {
+                                self.handle_slot(
+                                    ui,
+                                    player,
+                                    registry,
+                                    render_registry,
+                                    block_icons,
+                                    row,
+                                    col,
+                                );
+                            }
+                        });
+                        ui.add_space(2.0);
+                    }
+                    ui.separator();
+                }
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
                     let held_idx = player.held_item_stack_index();
@@ -238,6 +449,20 @@ impl Inventory {
                         );
                     }
                 });
+                if creative {
+                    // One-line interaction legend under the window; wrapped
+                    // because the localized string is longer than the grid.
+                    let hint = translate_or(
+                        i18n,
+                        "NEWorld.inventory.creative.hint",
+                        "Click: take a stack · Right-click: take one · \
+                         Shift+click: to inventory",
+                    );
+                    let hint = egui::RichText::new(hint)
+                        .small()
+                        .color(crate::client::ui::theme::muted(ui));
+                    ui.add(egui::Label::new(hint).wrap());
+                }
             });
 
         // Held stack follows the cursor. Drawn on top of everything via the
@@ -264,6 +489,150 @@ impl Inventory {
                 true,
             );
         }
+    }
+
+    /// Draw the creative catalogue: category tabs on top, then a scrollable
+    /// grid of every registered block in the selected category.
+    ///
+    /// The grid is rebuilt from `registry` each frame and never removes an
+    /// entry, so every item is infinitely obtainable. Clicks fill the cursor
+    /// stack (left = full stack, right = one item); shift-click quick-moves a
+    /// full stack into the player's inventory, mirroring MC.
+    ///
+    /// `compact` is true when the window is too short for the storage rows;
+    /// the palette then gets the space they would have used.
+    #[allow(clippy::too_many_arguments)] // same shape as `render_full`
+    fn render_creative_section(
+        &mut self,
+        ui: &mut Ui,
+        player: &mut Player,
+        registry: &BlockRegistry,
+        render_registry: &BlockRenderRegistry,
+        block_icons: &[TextureId],
+        i18n: &Arc<Mutex<I18n>>,
+        compact: bool,
+    ) {
+        use crate::client::ui::theme;
+
+        // A category can disappear when the registry changes underneath us
+        // (e.g. a mod reload). Fall back to the aggregate tab instead of
+        // painting a permanently empty panel.
+        if !self.creative_tab.available(registry) {
+            self.creative_tab = CreativeTab::All;
+        }
+
+        // ---- Tabs ----
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+            ui.spacing_mut().button_padding = vec2(8.0, 3.0);
+            for tab in CreativeTab::ALL {
+                if !tab.available(registry) {
+                    continue;
+                }
+                let selected = self.creative_tab == tab;
+                let label = translate_or(i18n, tab.i18n_key(), tab.fallback_label());
+                let text = egui::RichText::new(label).size(15.0);
+                if ui.add(egui::Button::selectable(selected, text)).clicked() {
+                    self.creative_tab = tab;
+                }
+            }
+        });
+        ui.add_space(2.0);
+
+        // ---- Palette ----
+        let rows = creative_palette_rows(ui.ctx().content_rect().height(), compact);
+        let palette_height = rows as f32 * SLOT_SIZE + (rows as f32 - 1.0) * CREATIVE_SLOT_GAP;
+        let catalog = creative_catalog(registry, self.creative_tab);
+        // Always draw a full fixed-size grid (padded with empty placeholders
+        // like MC's catalogue), so switching tabs doesn't resize the window.
+        // Tabs with more entries than fit scroll.
+        let grid_rows = rows.max(catalog.len().div_ceil(CREATIVE_COLS));
+        // Picked-up stacks are applied after the grid so the catalogue loop
+        // doesn't fight the borrow checker over `self.held`.
+        let mut picked: Option<(BlockId, bool)> = None;
+        egui::ScrollArea::vertical()
+            // Include the tab in the id so switching categories starts the
+            // new grid at the top instead of inheriting the old scroll offset.
+            .id_salt(("creative_palette", self.creative_tab))
+            .max_height(palette_height)
+            // Fixed viewport height regardless of how many entries the tab
+            // holds (or none at all), so the window doesn't jump when
+            // switching categories; width still follows the grid.
+            .auto_shrink([true, false])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing = vec2(CREATIVE_SLOT_GAP, CREATIVE_SLOT_GAP);
+                if catalog.is_empty() {
+                    let empty = translate_or(
+                        i18n,
+                        "NEWorld.inventory.creative.empty",
+                        "No blocks in this category yet.",
+                    );
+                    ui.label(egui::RichText::new(empty).small().color(theme::muted(ui)));
+                }
+                for row in 0..grid_rows {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = CREATIVE_SLOT_GAP;
+                        for col in 0..CREATIVE_COLS {
+                            let Some(&id) = catalog.get(row * CREATIVE_COLS + col) else {
+                                // Empty placeholder cell.
+                                let (rect, _) = ui.allocate_exact_size(
+                                    vec2(SLOT_SIZE, SLOT_SIZE),
+                                    Sense::hover(),
+                                );
+                                Self::paint_slot_into(
+                                    ui.painter(),
+                                    rect,
+                                    ItemStack::default(),
+                                    registry,
+                                    render_registry,
+                                    block_icons,
+                                    false,
+                                    false,
+                                );
+                                continue;
+                            };
+                            // Count 1 = no count text: the palette shows the
+                            // block art only, like MC's creative catalogue.
+                            let stack = ItemStack::new(id, 1);
+                            let response = Self::draw_slot(
+                                ui,
+                                stack,
+                                registry,
+                                render_registry,
+                                block_icons,
+                                false,
+                                true,
+                            );
+                            let display_name = registry.get(id).display_name.to_string();
+                            let response = response.on_hover_text(display_name);
+                            if response.clicked() {
+                                if ui.input(|input| input.modifiers.shift) {
+                                    // Quick-move: a whole stack straight into
+                                    // the player's storage, no cursor round-trip.
+                                    player.add_item(ItemStack::new(id, ItemStack::MAX_COUNT));
+                                } else {
+                                    picked = Some((id, true));
+                                }
+                            } else if response.secondary_clicked() {
+                                picked = Some((id, false));
+                            }
+                        }
+                    });
+                }
+            });
+        if let Some((id, full)) = picked {
+            self.take_from_catalog(id, full);
+        }
+    }
+
+    /// Put a creative-catalogue pick on the cursor: `full` selects a whole
+    /// stack (left click), otherwise a single item (right click).
+    ///
+    /// The catalogue entry itself is never consumed — the palette is rebuilt
+    /// from the block registry every frame — so this can be repeated forever.
+    fn take_from_catalog(&mut self, id: BlockId, full: bool) {
+        let count = if full { ItemStack::MAX_COUNT } else { 1 };
+        self.held = ItemStack::new(id, count);
     }
 
     /// Render one slot with click handling. Pure dispatch wrapper around
@@ -580,6 +949,15 @@ fn abbreviate(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::blocks::BlockInfo;
+    use crate::core::game::base_blocks::register_base_blocks;
+
+    /// Fresh registry holding only the 18 base-game blocks.
+    fn base_registry() -> (BlockRegistry, crate::core::game::base_blocks::BaseBlocks) {
+        let mut registry = BlockRegistry::new();
+        let base = register_base_blocks(&mut registry);
+        (registry, base)
+    }
 
     #[test]
     fn abbreviate_single_word_returns_first_three_chars() {
@@ -592,5 +970,151 @@ mod tests {
     fn abbreviate_multi_word_uses_initials() {
         assert_eq!(abbreviate("stone bricks"), "SB");
         assert_eq!(abbreviate("nether stone bricks"), "NSB");
+    }
+
+    #[test]
+    fn creative_catalog_all_contains_every_registered_block_sorted_by_name() {
+        let (registry, base) = base_registry();
+        let catalog = creative_catalog(&registry, CreativeTab::All);
+        assert_eq!(catalog.len(), 18);
+        // No empty slot in the catalogue.
+        assert!(!catalog.contains(&BlockId::default()));
+        // Every base block id is present exactly once.
+        for id in base.all() {
+            assert_eq!(catalog.iter().filter(|&&candidate| candidate == id).count(), 1);
+        }
+        // Sorted by display name, case-sensitive at the first char.
+        let names: Vec<&str> = catalog
+            .iter()
+            .map(|id| registry.get(*id).display_name.as_ref())
+            .collect();
+        let mut sorted = names.clone();
+        sorted.sort_unstable();
+        assert_eq!(names, sorted);
+    }
+
+    #[test]
+    fn creative_catalog_filters_by_category() {
+        let (registry, base) = base_registry();
+        let natural = creative_catalog(&registry, CreativeTab::Category(CreativeCategory::Natural));
+        assert!(natural.contains(&base.grass));
+        assert!(natural.contains(&base.dirt));
+        assert!(natural.contains(&base.sand));
+        assert!(!natural.contains(&base.stone));
+        assert!(!natural.contains(&base.tnt));
+
+        let functional =
+            creative_catalog(&registry, CreativeTab::Category(CreativeCategory::Functional));
+        assert_eq!(functional, vec![base.tnt]);
+    }
+
+    #[test]
+    fn creative_catalog_includes_unclassified_blocks_in_misc_only() {
+        let (mut registry, _) = base_registry();
+        // A mod-style block that never picks a tab.
+        let modded = registry.add(BlockInfo::new("mod.gizmo", "Gizmo"));
+        let misc =
+            creative_catalog(&registry, CreativeTab::Category(CreativeCategory::Miscellaneous));
+        assert_eq!(misc, vec![modded]);
+        // …and it still appears on the aggregate tab.
+        assert!(creative_catalog(&registry, CreativeTab::All).contains(&modded));
+    }
+
+    #[test]
+    fn empty_category_tabs_are_hidden_until_a_block_uses_them() {
+        let (mut registry, _) = base_registry();
+        assert!(!CreativeTab::Category(CreativeCategory::Miscellaneous).available(&registry));
+        // The aggregate tab is always available.
+        assert!(CreativeTab::All.available(&registry));
+        // Registering one block in the category makes its tab appear.
+        registry.add(
+            BlockInfo::new("mod.gizmo", "Gizmo")
+                .creative_category(CreativeCategory::Miscellaneous),
+        );
+        assert!(CreativeTab::Category(CreativeCategory::Miscellaneous).available(&registry));
+    }
+
+    #[test]
+    fn tab_i18n_keys_and_fallbacks_are_distinct() {
+        let keys: Vec<&str> = CreativeTab::ALL.iter().map(|tab| tab.i18n_key()).collect();
+        let labels: Vec<&str> = CreativeTab::ALL.iter().map(|tab| tab.fallback_label()).collect();
+        assert_eq!(keys.len(), CreativeTab::ALL.len());
+        for (index, key) in keys.iter().enumerate() {
+            assert!(key.starts_with("NEWorld.inventory.tab."));
+            assert!(!labels[index].is_empty());
+            // No duplicate keys / duplicate English labels.
+            assert!(!keys[..index].contains(key));
+            assert!(!labels[..index].contains(&labels[index]));
+        }
+    }
+
+    /// Height the palette needs for `rows` rows, mirroring the render code.
+    fn palette_height(rows: usize) -> f32 {
+        rows as f32 * SLOT_SIZE + (rows as f32 - 1.0) * CREATIVE_SLOT_GAP
+    }
+
+    #[test]
+    fn palette_rows_are_clamped_and_fit_the_viewport_budget() {
+        // Tall viewports get the full grid cap.
+        assert_eq!(creative_palette_rows(10_000.0, false), CREATIVE_MAX_ROWS);
+        assert_eq!(creative_palette_rows(10_000.0, true), CREATIVE_MAX_ROWS);
+        // Tiny viewports still get one usable row.
+        assert_eq!(creative_palette_rows(1.0, false), 1);
+        assert_eq!(creative_palette_rows(1.0, true), 1);
+
+        for height in [330.0, 369.0, 430.0, 461.5, 600.0, 720.0] {
+            let full = creative_palette_rows(height, false);
+            let compact = creative_palette_rows(height, true);
+            assert!((1..=CREATIVE_MAX_ROWS).contains(&full));
+            assert!((1..=CREATIVE_MAX_ROWS).contains(&compact));
+            // Dropping the storage rows never hurts the palette.
+            assert!(compact >= full);
+        }
+
+        // Above the chrome floor the computed palette must fit on screen.
+        for height in [430.0, 461.5, 600.0, 720.0] {
+            let full = creative_palette_rows(height, false);
+            assert!(
+                palette_height(full) + CREATIVE_FULL_CHROME <= height + 0.01,
+                "full layout overflows at {height}pt: {full} rows"
+            );
+        }
+        for height in [330.0, 369.0, 430.0, 461.5, 600.0, 720.0] {
+            let compact = creative_palette_rows(height, true);
+            assert!(
+                palette_height(compact) + CREATIVE_COMPACT_CHROME <= height + 0.01,
+                "compact layout overflows at {height}pt: {compact} rows"
+            );
+        }
+    }
+
+    #[test]
+    fn palette_grid_covers_the_whole_catalog_for_base_blocks() {
+        let (registry, _) = base_registry();
+        let catalog = creative_catalog(&registry, CreativeTab::All);
+        // 18 base blocks fit in two 10-wide rows — no scrolling needed.
+        assert_eq!(catalog.len().div_ceil(CREATIVE_COLS), 2);
+    }
+
+    #[test]
+    fn catalog_pick_puts_a_full_or_single_stack_on_the_cursor() {
+        let mut inventory = Inventory::default();
+        let stone = BlockId::new(15);
+
+        // Left click: a whole stack.
+        inventory.take_from_catalog(stone, true);
+        assert_eq!(
+            inventory.held,
+            ItemStack::new(stone, ItemStack::MAX_COUNT)
+        );
+        // Right click: exactly one item.
+        inventory.take_from_catalog(stone, false);
+        assert_eq!(inventory.held, ItemStack::new(stone, 1));
+        // Unlimited: picking the same entry again refills the cursor even
+        // after the stack would have been "used" elsewhere.
+        inventory.held = ItemStack::default();
+        inventory.take_from_catalog(stone, true);
+        assert_eq!(inventory.held.count, ItemStack::MAX_COUNT);
+        assert_eq!(inventory.held.id, stone);
     }
 }

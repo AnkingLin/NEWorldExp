@@ -279,8 +279,14 @@ impl GameScreen {
                 chat_history: &history,
             };
             self.hud.render(ctx, &frame);
-            self.inventory
-                .render(ctx, player, registry, render_registry, block_icons);
+            self.inventory.render(
+                ctx,
+                player,
+                registry,
+                render_registry,
+                block_icons,
+                &self.i18n,
+            );
         }
 
         transition

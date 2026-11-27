@@ -27,6 +27,6 @@ mod registry;
 
 pub use data::{BlockData, BlockId, BlockLight, BlockState};
 pub use face::{BlockFaceMapping, face_axis, face_index_static};
-pub use info::BlockInfo;
+pub use info::{BlockInfo, CreativeCategory};
 pub use orientation::BlockOrientation;
 pub use registry::BlockRegistry;

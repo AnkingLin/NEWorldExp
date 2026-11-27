@@ -54,6 +54,17 @@
 "NEWorld.pause.continue" = "Continue game"
 "NEWorld.pause.back" = "Back to main menu"
 
+"NEWorld.inventory.title" = "Inventory"
+"NEWorld.inventory.creative_title" = "Creative Inventory"
+"NEWorld.inventory.tab.all" = "All"
+"NEWorld.inventory.tab.building" = "Building"
+"NEWorld.inventory.tab.natural" = "Natural"
+"NEWorld.inventory.tab.decoration" = "Decoration"
+"NEWorld.inventory.tab.functional" = "Functional"
+"NEWorld.inventory.tab.misc" = "Misc"
+"NEWorld.inventory.creative.hint" = "Click: take a stack · Right-click: take one · Shift+click: to inventory"
+"NEWorld.inventory.creative.empty" = "No blocks in this category yet"
+
 "NEWorld.create.caption" = "CREATE A NEW WORLD"
 "NEWorld.create.inputname" = "Input world name"
 "NEWorld.create.ok" = "OK"

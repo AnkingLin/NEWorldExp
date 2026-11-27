@@ -1616,8 +1616,8 @@ impl Game {
     }
 
     /// Place the currently-held hotbar block onto the face the ray entered
-    /// through. Decrements the held stack by one. No-op when the held slot
-    /// is empty.
+    /// through. Decrements the held stack by one in survival; creative mode
+    /// places for free. No-op when the held slot is empty.
     fn try_place(&mut self) {
         let Some(hit) = self.selected else {
             return;
@@ -1670,14 +1670,18 @@ impl Game {
             true,
         );
 
-        // Decrement the hotbar stack. In creative we could keep the stack
-        // full, but the C++ build always decrements — so we mirror that.
-        let idx = self.player.held_item_stack_index();
-        let slot = self.player.inventory_item_stack_mut(3, idx);
-        if slot.count > 0 {
-            slot.count -= 1;
-            if slot.count == 0 {
-                *slot = ItemStack::default();
+        // Consume one item from the hotbar in survival. Creative mode
+        // leaves the stack untouched: the catalogue is infinite anyway and
+        // MC's creative mode never depletes a stack when placing, so
+        // building with a 1-count stack doesn't run out mid-wall.
+        if self.player.game_mode() == GameMode::Survival {
+            let idx = self.player.held_item_stack_index();
+            let slot = self.player.inventory_item_stack_mut(3, idx);
+            if slot.count > 0 {
+                slot.count -= 1;
+                if slot.count == 0 {
+                    *slot = ItemStack::default();
+                }
             }
         }
     }
