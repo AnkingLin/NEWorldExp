@@ -50,8 +50,15 @@ impl Element for TextEdit<'_> {
 
     fn show(&mut self, ui: &mut Ui, origin: Point) {
         let rect = rect_at(origin, self.size);
+        // Centre the single-line field in its row (rows are taller than the
+        // field so buttons and inputs on the same screen share a baseline).
+        let field_h = ui.spacing().interact_size.y.max(24.0);
+        let band = egui::Rect::from_min_size(
+            egui::pos2(rect.left(), rect.center().y - field_h * 0.5),
+            egui::vec2(rect.width(), field_h),
+        );
         let resp = ui.put(
-            rect,
+            band,
             egui::TextEdit::singleline(self.text)
                 .hint_text(&self.hint)
                 .desired_width(f32::INFINITY),

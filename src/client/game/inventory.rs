@@ -23,8 +23,14 @@ use crate::core::blocks::{BlockId, BlockRegistry};
 use crate::core::game::player::Player;
 use crate::items::ItemStack;
 
-/// Slot size in pixels (matches the C++ 32×32).
-const SLOT_SIZE: f32 = 32.0;
+/// Slot size in pixels. The C++ original used 32×32; 40 px scales the
+/// always-visible hotbar to the rest of the menu type scale so the block
+/// icons read at a glance.
+const SLOT_SIZE: f32 = 40.0;
+/// Gap between adjacent hotbar slots.
+const SLOT_GAP: f32 = 4.0;
+/// Padding inside the hotbar's rounded backing strip.
+const HOTBAR_PAD: f32 = 6.0;
 
 /// Inventory state — `open` flag plus the cursor's currently-held stack.
 #[derive(Default)]
@@ -68,30 +74,70 @@ impl Inventory {
         render_registry: &BlockRenderRegistry,
         block_icons: &[TextureId],
     ) {
+        use crate::client::ui::theme;
+
         let row = 3;
         let held_idx = player.held_item_stack_index();
-        let total_w = 10.0 * SLOT_SIZE + 9.0 * 2.0;
+        let total_w = 10.0 * SLOT_SIZE + 9.0 * SLOT_GAP;
         egui::Area::new("hotbar".into())
-            .anchor(Align2::CENTER_BOTTOM, vec2(0.0, -8.0))
+            .anchor(Align2::CENTER_BOTTOM, vec2(0.0, -10.0))
             .interactable(false)
             .show(ctx, |ui| {
-                ui.set_min_size(vec2(total_w, SLOT_SIZE + 8.0));
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 2.0;
-                    for col in 0..10 {
-                        let slot = *player.inventory_item_stack(row, col);
-                        let highlighted = col == held_idx;
-                        Self::draw_slot(
-                            ui,
-                            slot,
-                            registry,
-                            render_registry,
-                            block_icons,
-                            highlighted,
-                            false,
-                        );
-                    }
-                });
+                // One rounded glass strip behind all slots: it groups the
+                // hotbar into a single HUD element instead of ten floating
+                // squares, and keeps the block icons readable over bright
+                // terrain.
+                let strip_size = vec2(
+                    total_w + HOTBAR_PAD * 2.0,
+                    SLOT_SIZE + HOTBAR_PAD * 2.0,
+                );
+                let (strip, _) = ui.allocate_exact_size(strip_size, Sense::hover());
+                let dark = ui.visuals().dark_mode;
+                let strip_fill = if dark {
+                    theme::rgba(14, 16, 22, 150)
+                } else {
+                    theme::rgba(255, 255, 255, 108)
+                };
+                let strip_border = if dark {
+                    theme::rgba(255, 255, 255, 40)
+                } else {
+                    theme::rgba(255, 255, 255, 150)
+                };
+                theme::soft_shadow(
+                    ui.painter(),
+                    strip,
+                    16,
+                    if dark {
+                        theme::rgba(0, 0, 0, 200)
+                    } else {
+                        theme::rgba(24, 34, 50, 90)
+                    },
+                    vec2(0.0, 3.0),
+                    6.0,
+                );
+                theme::surface(ui.painter(), strip, 16, strip_fill, strip_border);
+
+                for col in 0..10 {
+                    let slot = *player.inventory_item_stack(row, col);
+                    let highlighted = col == held_idx;
+                    let slot_rect = Rect::from_min_size(
+                        Pos2::new(
+                            strip.left() + HOTBAR_PAD + col as f32 * (SLOT_SIZE + SLOT_GAP),
+                            strip.top() + HOTBAR_PAD,
+                        ),
+                        vec2(SLOT_SIZE, SLOT_SIZE),
+                    );
+                    Self::paint_slot_into(
+                        ui.painter(),
+                        slot_rect,
+                        slot,
+                        registry,
+                        render_registry,
+                        block_icons,
+                        highlighted,
+                        false,
+                    );
+                }
             });
     }
 
@@ -117,11 +163,43 @@ impl Inventory {
                     .rect_filled(rect, 0.0, Color32::from_black_alpha(120));
             });
 
+        // Panel frame follows the menu design system: translucent surface,
+        // hairline border, generous rounding, soft drop shadow.
+        let style = ctx.global_style();
+        let panel_dark = style.visuals.dark_mode;
+        let panel_fill = if panel_dark {
+            crate::client::ui::theme::rgba(18, 21, 27, 238)
+        } else {
+            crate::client::ui::theme::rgba(248, 250, 253, 240)
+        };
+        let panel_stroke = if panel_dark {
+            crate::client::ui::theme::rgba(255, 255, 255, 44)
+        } else {
+            crate::client::ui::theme::rgba(24, 34, 50, 34)
+        };
+        let frame = egui::Frame::window(&style)
+            .fill(panel_fill)
+            .stroke(Stroke::new(1.0_f32, panel_stroke))
+            .corner_radius(egui::CornerRadius::same(16))
+            .inner_margin(egui::Margin::same(18))
+            .shadow(egui::epaint::Shadow {
+                offset: [0, 10],
+                blur: 32,
+                spread: 0,
+                color: if panel_dark {
+                    crate::client::ui::theme::rgba(0, 0, 0, 170)
+                } else {
+                    crate::client::ui::theme::rgba(24, 34, 50, 70)
+                },
+            });
+
         egui::Window::new("Inventory")
             .collapsible(false)
             .resizable(false)
             .anchor(Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .frame(frame)
             .show(ctx, |ui| {
+                ui.spacing_mut().item_spacing.y = 6.0;
                 // Rows 0..3 in inventory order (top to bottom). The hotbar
                 // is row 3 in the player's storage; we render it last with a
                 // visual separator.
@@ -350,12 +428,23 @@ impl Inventory {
         let dark = painter.ctx().global_style().visuals.dark_mode;
         let (bg, border, fallback_text, count_text, count_shadow) =
             slot_palette(dark, highlighted, hovered);
-        painter.rect_filled(rect, 2.0, bg);
+        let radius = egui::CornerRadius::same(9);
+        if highlighted {
+            // Held slot: an accent halo under the slot plus a 2 px accent
+            // ring. The halo bleeds into the 4 px inter-slot gap, which is
+            // exactly the "selected" cue without shifting the grid.
+            painter.rect_filled(
+                rect.expand(2.0),
+                egui::CornerRadius::same(11),
+                crate::client::ui::theme::fade(crate::client::ui::theme::ACCENT, 0.32),
+            );
+        }
+        painter.rect_filled(rect, radius, bg);
         painter.rect_stroke(
             rect,
-            2.0,
-            Stroke::new(1.0_f32, border),
-            egui::StrokeKind::Middle,
+            radius,
+            Stroke::new(if highlighted { 2.0_f32 } else { 1.0_f32 }, border),
+            egui::StrokeKind::Inside,
         );
 
         if stack.empty() || stack.id == BlockId::default() {
@@ -370,8 +459,9 @@ impl Inventory {
         // unit tests).
         let layer = render_registry.face(stack.id, 0).0 as usize;
         if let Some(tex_id) = block_icons.get(layer) {
-            // Inset by 2 px so the slot border stays visible around the icon.
-            let icon_rect = rect.shrink(2.0);
+            // Inset so the slot border and radius stay visible around the
+            // block art.
+            let icon_rect = rect.shrink(5.0);
             painter.image(
                 *tex_id,
                 icon_rect,
@@ -384,7 +474,7 @@ impl Inventory {
                 rect.center() + vec2(0.0, -4.0),
                 Align2::CENTER_CENTER,
                 label,
-                FontId::proportional(13.0),
+                FontId::proportional(17.0),
                 fallback_text,
             );
         }
@@ -398,14 +488,14 @@ impl Inventory {
                 pos + vec2(1.0, 1.0),
                 Align2::RIGHT_BOTTOM,
                 &text,
-                FontId::proportional(11.0),
+                FontId::proportional(12.5),
                 count_shadow,
             );
             painter.text(
                 pos,
                 Align2::RIGHT_BOTTOM,
                 text,
-                FontId::proportional(11.0),
+                FontId::proportional(12.5),
                 count_text,
             );
         }
@@ -414,52 +504,56 @@ impl Inventory {
 
 /// Pick the per-slot palette for a given theme + state combo. Returns
 /// `(background, border, fallback_text, count_text, count_shadow)`.
+///
+/// Slots are translucent glass so the block icons sit on the world rather
+/// than on a second opaque layer; the held slot mixes toward the UI accent
+/// so the HUD reads as part of the same design system as the menus.
 fn slot_palette(
     dark: bool,
     highlighted: bool,
     hovered: bool,
 ) -> (Color32, Color32, Color32, Color32, Color32) {
-    if dark {
-        let bg = if highlighted {
-            Color32::from_rgb(80, 80, 110)
-        } else {
-            Color32::from_gray(50)
-        };
-        let border = if hovered {
-            Color32::from_gray(220)
-        } else if highlighted {
-            Color32::from_rgb(180, 180, 220)
-        } else {
-            Color32::from_gray(110)
-        };
-        (
-            bg,
-            border,
-            Color32::from_rgb(240, 240, 240),
-            Color32::WHITE,
-            Color32::from_black_alpha(180),
-        )
+    use crate::client::ui::theme;
+
+    let idle = if dark {
+        theme::rgba(255, 255, 255, 18)
     } else {
-        let bg = if highlighted {
-            Color32::from_rgb(200, 215, 245)
-        } else {
-            Color32::from_gray(225)
-        };
-        let border = if hovered {
-            Color32::from_gray(60)
-        } else if highlighted {
-            Color32::from_rgb(80, 110, 180)
-        } else {
-            Color32::from_gray(150)
-        };
-        (
-            bg,
-            border,
-            Color32::from_rgb(40, 40, 40),
-            Color32::BLACK,
-            Color32::from_white_alpha(180),
-        )
+        theme::rgba(255, 255, 255, 210)
+    };
+    let hover = if dark {
+        theme::rgba(255, 255, 255, 40)
+    } else {
+        theme::rgba(255, 255, 255, 246)
+    };
+    let mut bg = if hovered { hover } else { idle };
+    let mut border = if dark {
+        theme::rgba(255, 255, 255, 48)
+    } else {
+        theme::rgba(24, 34, 50, 46)
+    };
+    if highlighted {
+        bg = theme::mix(bg, theme::ACCENT, if dark { 0.30 } else { 0.38 });
+        border = theme::ACCENT;
     }
+    (
+        bg,
+        border,
+        if dark {
+            theme::TEXT_ON_DARK
+        } else {
+            theme::TEXT_ON_LIGHT
+        },
+        if dark {
+            Color32::WHITE
+        } else {
+            theme::TEXT_ON_LIGHT
+        },
+        if dark {
+            theme::rgba(0, 0, 0, 190)
+        } else {
+            theme::rgba(255, 255, 255, 200)
+        },
+    )
 }
 
 /// Pick a short, readable label for a block name. Used as the fallback when

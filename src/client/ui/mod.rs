@@ -1,7 +1,11 @@
 //! UI infrastructure — Rust-specific layout engine and widget set.
 //!
-//! Two halves:
+//! Three halves:
 //!
+//! * [`theme`] — the design system: palette, typography scale, corner
+//!   radii, the menu backdrop and shared painting helpers. Every visual
+//!   constant the UI uses lives here, so the whole game reads as one
+//!   product instead of stock egui chrome.
 //! * [`layout`] — the core abstractions: geometry types ([`Point`],
 //!   [`Size`], [`Constraint`], [`Alignment`]) and the [`Element`] trait
 //!   that every widget implements. No widget-specific code lives here.
@@ -17,44 +21,34 @@
 //! [`Alignment`]: layout::Alignment
 //! [`Element`]: layout::Element
 
-use egui::{Color32, Context};
+use egui::Context;
 
 use layout::{Constraint, Element, Point};
 
 pub mod layout;
+pub mod theme;
 pub mod widgets;
 
 /// Build, layout, and show a single-frame view inside a transparent
 /// `CentralPanel`. The root is taken by value (any concrete `E: Element`)
 /// so no boxing happens at the top of the tree — it's monomorphised per
-/// call site. Theming follows `ctx.global_style().visuals`.
+/// call site. Theming follows `ctx.global_style().visuals`; see
+/// [`theme::apply`] for the design system that populates it.
 ///
 /// The panel frame is forced to a transparent fill so whatever was drawn
 /// to the surface before the egui pass — the rotating menu-background
-/// (out-of-game) or the live world (paused in-game) — shows through. A
-/// full-screen dimmer scrim is painted *under* the widget content (via
-/// the same painter, before the layout root paints) so the backdrop
-/// doesn't compete with text legibility. Scrim colour follows the
-/// active theme; widgets sit on top because they're submitted to the
-/// painter after the `rect_filled` call. Used by every menu screen
-/// including the in-game pause menu.
+/// (out-of-game) or the live world (paused in-game) — shows through.
+/// [`theme::paint_backdrop`] is painted *under* the widget content (via
+/// the same painter, before the layout root paints): a base dimmer plus a
+/// four-sided vignette. That single surface is what makes every screen
+/// share the same "designed" backdrop instead of relying on a flat scrim,
+/// and it darkens the corners so the centred menu column keeps the eye.
+/// Used by every menu screen including the in-game pause menu.
 pub fn show<E: Element>(ctx: &Context, mut root: E) {
     egui::Area::new(egui::Id::new("root")).show(ctx, |ui| {
         let rect = ui.content_rect();
-        ui.painter().rect_filled(rect, 0.0, scrim_color(ctx));
+        theme::paint_backdrop(ui, rect);
         root.layout(ctx, Constraint::new(rect.width(), rect.height()));
         root.show(ui, Point::new(rect.min.x, rect.min.y));
     });
-}
-
-/// Theme-dependent scrim colour. Dark theme → black-alpha (dim toward
-/// black so dark widget chrome reads against it); light theme →
-/// white-alpha (lift toward white so light widget chrome reads against
-/// it).
-fn scrim_color(ctx: &Context) -> Color32 {
-    if ctx.global_style().visuals.dark_mode {
-        Color32::from_black_alpha(128)
-    } else {
-        Color32::from_white_alpha(64)
-    }
 }

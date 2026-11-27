@@ -36,7 +36,7 @@ mod select_button;
 mod slider;
 mod text_edit;
 
-pub use button::Button;
+pub use button::{Button, ButtonKind};
 pub use containers::{Aligned, Padding, Sizer, Spacer};
 pub use flex::{
     CrossAxisAlignment, CrossAxisSize, Flex, FlexDirection, FlexItem, MainAxisAlignment,

@@ -263,26 +263,10 @@ impl App {
         let effective_ppp = state.window.scale_factor() as f32 * cfg.ui_scale.max(0.1);
         state.egui_renderer.set_pixels_per_point(effective_ppp);
 
-        // Live theme switch — re-applying every frame is cheap (egui
-        // diffs internally) and keeps us from caching a separate
-        // "applied theme" flag.
-        //
-        // `override_text_color` is forced to the button-text colour
-        // (`widgets.inactive.fg_stroke.color`) so every text widget —
-        // labels, slider value displays, window content, our own
-        // `Label` element — renders at the same brightness as button
-        // labels. Without this, egui's default `text_color()` falls
-        // back to `widgets.noninteractive.fg_stroke.color`, which is
-        // visibly dimmer under the dark theme and causes slider /
-        // banner labels to read as washed-out gray next to the
-        // brighter button text.
-        let mut visuals = if cfg.dark_theme {
-            egui::Visuals::dark()
-        } else {
-            egui::Visuals::light()
-        };
-        visuals.override_text_color = Some(visuals.widgets.inactive.fg_stroke.color);
-        state.egui_renderer.context().set_visuals(visuals);
+        // Live theme switch — re-apply the whole design system every frame
+        // (egui diffs the style internally, so this is cheap) so the
+        // options-screen theme toggle and `ui_scale` changes are live.
+        crate::client::ui::theme::apply(state.egui_renderer.context(), cfg.dark_theme);
 
         // VSync — only reconfigure the surface on actual change, since
         // `Surface::configure` is not free.

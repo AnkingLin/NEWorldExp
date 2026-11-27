@@ -41,9 +41,14 @@ const FILTER_ID_VERTICAL: i32 = 2;
 /// path used: a wide, soft kernel that hides image detail without going
 /// fully grey. `radius` is in target pixels; `step_size` strides the
 /// inner loop.
-const BLUR_RADIUS: f32 = 18.0;
+/// Gaussian blur tuning. Deliberately softer-touch than the C++ build's
+/// original blur: a very wide kernel turns the landscape into flat fog, and
+/// the menu loses the depth cue of "there is a world behind this". This
+/// keeps the terrain readable as silhouettes while still pushing it out of
+/// focus, and the backdrop scrim in `ui::theme` adds the actual contrast.
+const BLUR_RADIUS: f32 = 10.0;
 const BLUR_STEP: f32 = 2.0;
-const BLUR_SIGMA: f32 = 9.0;
+const BLUR_SIGMA: f32 = 5.0;
 
 /// Sky-cube uniform layout. One `mat4x4<f32>` (64 B) plus a `vec4<f32>`
 /// (16 B) of scalar parameters — total 80 B, but we round up to 96 B

@@ -43,7 +43,7 @@ use crate::ui::widgets::{
 
 /// Height of a single world-list entry, in logical pixels — matches the
 /// C++ `Sizer({.max_height = 72})` from `old/src/menus/world_menu.cpp:46`.
-const ENTRY_ROW_HEIGHT: f32 = 72.0;
+const ENTRY_ROW_HEIGHT: f32 = 48.0;
 
 /// World selection screen.
 pub struct WorldSelectScreen {
@@ -129,7 +129,12 @@ impl Screen for WorldSelectScreen {
         }
         entry_items.push(FlexItem::new(Sizer::height(
             ENTRY_ROW_HEIGHT,
-            Button::new(&new_label).clicked(&mut create_clicked),
+            // Latest row in the list: match the world rows' left alignment
+            // so the column reads as one list, not a list plus a button.
+            Button::new(&new_label)
+                .chevron()
+                .align_left()
+                .clicked(&mut create_clicked),
         )));
         let entries_column = Flex::column(entry_items);
 
@@ -138,7 +143,7 @@ impl Screen for WorldSelectScreen {
             // caption
             FlexItem::new(Sizer::height(
                 MENU_ROW_HEIGHT,
-                Aligned::center(Label::new(&caption)),
+                Aligned::center(Label::new(&caption).heading()),
             )),
             FlexItem::new(Spacer::height(MENU_ROW_SPACING)),
             // scrollable entries — flex-grow consumes leftover height

@@ -12,14 +12,15 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use egui::{Align2, Color32, Context, RichText, TextureId, vec2};
+use egui::{Align2, Context, TextureId};
 
 use super::action::WorldActionQueue;
 use super::screen::{Screen, Transition};
 use super::{
-    MENU_COL_SPACING, MENU_MAX_WIDTH, MENU_PADDING, MENU_ROW_HEIGHT, MENU_ROW_SPACING,
-    OptionsScreen, WorldSelectScreen, t,
+    MENU_BUTTON_WIDTH, MENU_COL_SPACING, MENU_CTA_HEIGHT, MENU_MAX_WIDTH, MENU_PADDING,
+    MENU_ROW_HEIGHT, MENU_ROW_SPACING, OptionsScreen, WorldSelectScreen, t,
 };
+use crate::client::ui::theme;
 use crate::config::Config;
 use crate::globalization::I18n;
 use crate::ui;
@@ -102,26 +103,43 @@ impl Screen for TitleScreen {
                     self.title_icon_size.1 as f32,
                 )
                 .fit(BoxFit::Contain)
-                .alignment(Alignment::Center),
+                .alignment(Alignment::Center)
+                // Dark contour + silhouette shadow from the logo's own
+                // alpha: the wordmark is light-on-dark artwork, so without
+                // an edge it dissolves into the blurred backdrop.
+                .contour(2.0, egui::Color32::from_black_alpha(120))
+                .drop_shadow(egui::Color32::from_black_alpha(110)),
+            ))),
+            (FlexItem::new(Spacer::height(26.0))),
+            (FlexItem::new(Sizer::height(
+                MENU_CTA_HEIGHT,
+                Aligned::center(Sizer::new(
+                    MENU_BUTTON_WIDTH,
+                    MENU_CTA_HEIGHT,
+                    Button::new(&start_label)
+                        .primary()
+                        .clicked(&mut start_clicked),
+                )),
             ))),
             (FlexItem::new(Spacer::height(MENU_ROW_SPACING))),
             (FlexItem::new(Sizer::height(
                 MENU_ROW_HEIGHT,
-                Button::new(&start_label).clicked(&mut start_clicked),
-            ))),
-            (FlexItem::new(Spacer::height(MENU_ROW_SPACING))),
-            (FlexItem::new(Sizer::height(
-                MENU_ROW_HEIGHT,
-                Flex::row(vec![
-                    FlexItem::flex(
-                        1.0,
-                        Button::new(&options_label).clicked(&mut options_clicked),
-                    ),
-                    FlexItem::new(Spacer::width(MENU_COL_SPACING)),
-                    FlexItem::flex(1.0, Button::new(&exit_label).clicked(&mut exit_clicked)),
-                ])
-                .main_size(MainAxisSize::Max)
-                .cross_size(CrossAxisSize::Max),
+                Aligned::center(Sizer::new(
+                    MENU_BUTTON_WIDTH,
+                    MENU_ROW_HEIGHT,
+                    Flex::row(vec![
+                        FlexItem::flex(
+                            1.0,
+                            Button::new(&options_label)
+                                .chevron()
+                                .clicked(&mut options_clicked),
+                        ),
+                        FlexItem::new(Spacer::width(MENU_COL_SPACING)),
+                        FlexItem::flex(1.0, Button::new(&exit_label).clicked(&mut exit_clicked)),
+                    ])
+                    .main_size(MainAxisSize::Max)
+                    .cross_size(CrossAxisSize::Max),
+                )),
             ))),
         ])
         .main_size(MainAxisSize::Max)
@@ -135,22 +153,38 @@ impl Screen for TitleScreen {
 
         ui::show(ctx, root);
 
-        // Help line anchored to the bottom-left of the whole window —
-        // mirrors the C++ `StackItem({.alignment = BOTTOM_LEFT}, …)`. Lives
-        // outside the layout root because it's positioned relative to the
-        // viewport, not the centred menu column.
+        // Corner chrome: help hint bottom-left, build version bottom-right.
+        // Painted on the foreground layer so no widget can cover them, with
+        // an explicit shadow because the vignette makes the bottom edge the
+        // darkest part of the backdrop.
+        let screen = ctx.content_rect();
+        let style = ctx.global_style();
+        let corner = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::new("title.corner"),
+        ));
+        let small = egui::TextStyle::Small.resolve(&style);
+        let corner_color = theme::fade(theme::on_backdrop_muted(), 0.95);
+        let corner_shadow = Some(theme::rgba(0, 0, 0, 180));
         if !help_label.is_empty() {
-            egui::Area::new("title.help".into())
-                .anchor(Align2::LEFT_BOTTOM, vec2(8.0, -8.0))
-                .interactable(false)
-                .show(ctx, |ui| {
-                    ui.label(
-                        RichText::new(help_label)
-                            .color(Color32::from_gray(200))
-                            .size(13.0),
-                    );
-                });
+            theme::text_ink_bottom_left(
+                &corner,
+                screen.left() + 14.0,
+                screen.bottom() - 12.0,
+                help_label,
+                small.clone(),
+                corner_color,
+                corner_shadow,
+            );
         }
+        theme::text_with_shadow(
+            &corner,
+            egui::pos2(screen.right() - 14.0, screen.bottom() - 12.0),
+            Align2::RIGHT_BOTTOM,
+            concat!("NEWorld ", env!("CARGO_PKG_VERSION")),
+            small,
+            theme::fade(corner_color, 0.75),
+        );
 
         if start_clicked {
             Transition::Push(Box::new(WorldSelectScreen::new(

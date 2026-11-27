@@ -85,7 +85,7 @@ impl Screen for ShaderOptionsScreen {
         let body = Flex::column(vec![
             FlexItem::new(Sizer::height(
                 MENU_ROW_HEIGHT,
-                Aligned::center(Label::new(&caption)),
+                Aligned::center(Label::new(&caption).heading()),
             )),
             FlexItem::new(Spacer::height(MENU_ROW_SPACING)),
             // Row 1: advanced render toggle | shadow resolution slider

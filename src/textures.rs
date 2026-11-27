@@ -226,14 +226,16 @@ impl Atlases {
             Some("block_noise"),
         )?;
 
-        let splash = load_2d(
+        // UI art is sampled by egui; see [`load_2d_ui_art`] for the
+        // additive-vs-premultiplied fringe handling.
+        let splash = load_2d_ui_art(
             device,
             queue,
             &ui.join("splash.png"),
             wgpu::TextureFormat::Rgba8UnormSrgb,
             Some("ui_splash"),
         )?;
-        let title = load_2d(
+        let title = load_2d_ui_art(
             device,
             queue,
             &ui.join("title.png"),
@@ -346,6 +348,129 @@ fn decode_rgba(path: &Path) -> Result<(u32, u32, Vec<u8>), AtlasError> {
     Ok((w, h, rgba.into_raw()))
 }
 
+/// Load a 2-D texture that egui will sample — the UI artwork.
+///
+/// These PNGs were authored for the C++ build's *additive* title blending:
+/// the bright letter faces sit at ~50 % alpha and are meant to lift the
+/// scene rather than occlude it. egui composites with premultiplied alpha
+/// instead, so uploading the pixels untouched makes the antialiased
+/// silhouette fringe add its full RGB — the white outline that shows up
+/// around the logo.
+///
+/// Rather than premultiplying everything (which would flatten the artwork's
+/// intended glow into grey), only the fringe pixels that actually border
+/// fully-transparent area are premultiplied. That is the standard "alpha
+/// bleed" correction: interior highlights keep their authored brightness,
+/// while the silhouette stops glowing white.
+fn load_2d_ui_art(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    path: &Path,
+    format: wgpu::TextureFormat,
+    label: Option<&str>,
+) -> Result<Atlas2d, AtlasError> {
+    let (width, height, mut bytes) = decode_rgba(path)?;
+    erode_silhouette_rim(&mut bytes, width, height);
+    premultiply_glow_fringe(&mut bytes, width, height);
+    upload_2d(device, queue, path, format, label, width, height, &bytes)
+}
+
+/// Drop the outermost pixel ring of the artwork's silhouette.
+///
+/// The shipped wordmark carries a baked 1-px white dotted outline along its
+/// top edges (a leftover of the C++ render). On a dark backdrop it reads as
+/// a cheap glowing fringe, and because the title art is composited
+/// additively every bright dot adds its full RGB. A 1-px alpha erosion
+/// removes exactly that ring; RGB is scaled with the new alpha so the
+/// additive contribution vanishes with it instead of glowing from a
+/// transparent pixel.
+fn erode_silhouette_rim(bytes: &mut [u8], width: u32, height: u32) {
+    let (w, h) = (width as usize, height as usize);
+    let alpha_at = |x: usize, y: usize| bytes[(y * w + x) * 4 + 3];
+    let mut new_alpha = vec![0u8; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            let mut min_a = 255u8;
+            for dy in -1i32..=1 {
+                for dx in -1i32..=1 {
+                    let nx = x as i32 + dx;
+                    let ny = y as i32 + dy;
+                    // Outside the image counts as transparent, so the border
+                    // ring is eroded too.
+                    let a = if nx < 0 || ny < 0 || nx >= w as i32 || ny >= h as i32 {
+                        0
+                    } else {
+                        alpha_at(nx as usize, ny as usize)
+                    };
+                    min_a = min_a.min(a);
+                }
+            }
+            new_alpha[y * w + x] = min_a;
+        }
+    }
+
+    for (i, px) in bytes.chunks_exact_mut(4).enumerate() {
+        let old = px[3];
+        let new = new_alpha[i];
+        if new == old {
+            continue;
+        }
+        if new == 0 {
+            px[..3].fill(0);
+        } else {
+            // Fade RGB with the removed coverage so additive blending keeps
+            // the same total radiance at the edge.
+            let scale = u32::from(new) * 255 / u32::from(old).max(1);
+            for channel in &mut px[..3] {
+                *channel = ((u32::from(*channel) * scale) / 255) as u8;
+            }
+        }
+        px[3] = new;
+    }
+}
+
+/// Premultiply RGB by alpha for every partially transparent pixel that
+/// touches a fully transparent neighbour (i.e. the antialiased silhouette).
+fn premultiply_glow_fringe(bytes: &mut [u8], width: u32, height: u32) {
+    let (w, h) = (width as usize, height as usize);
+    let alpha_at = |x: usize, y: usize| bytes[(y * w + x) * 4 + 3];
+
+    let mut fringe = vec![false; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            let a = alpha_at(x, y);
+            if a == 0 || a == 255 {
+                continue;
+            }
+            let mut bordered_by_clear = false;
+            'scan: for dy in -1i32..=1 {
+                for dx in -1i32..=1 {
+                    let nx = x as i32 + dx;
+                    let ny = y as i32 + dy;
+                    if nx < 0 || ny < 0 || nx >= w as i32 || ny >= h as i32 {
+                        continue;
+                    }
+                    if alpha_at(nx as usize, ny as usize) == 0 {
+                        bordered_by_clear = true;
+                        break 'scan;
+                    }
+                }
+            }
+            fringe[y * w + x] = bordered_by_clear;
+        }
+    }
+
+    for (i, px) in bytes.chunks_exact_mut(4).enumerate() {
+        if !fringe[i] {
+            continue;
+        }
+        let a = u32::from(px[3]);
+        for channel in &mut px[..3] {
+            *channel = ((u32::from(*channel) * a + 127) / 255) as u8;
+        }
+    }
+}
+
 /// Build a fresh `io::Error` mirroring an `image::ImageError::IoError`.
 ///
 /// Avoids consuming the original error so we can also include it in the
@@ -368,7 +493,22 @@ fn load_2d(
     label: Option<&str>,
 ) -> Result<Atlas2d, AtlasError> {
     let (width, height, bytes) = decode_rgba(path)?;
+    upload_2d(device, queue, path, format, label, width, height, &bytes)
+}
 
+/// Upload already-decoded RGBA8 pixels into a freshly created 2-D texture.
+#[allow(clippy::too_many_arguments)]
+fn upload_2d(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    path: &Path,
+    format: wgpu::TextureFormat,
+    label: Option<&str>,
+    width: u32,
+    height: u32,
+    bytes: &[u8],
+) -> Result<Atlas2d, AtlasError> {
+    let _ = path;
     let size = wgpu::Extent3d {
         width,
         height,
@@ -392,7 +532,7 @@ fn load_2d(
             origin: wgpu::Origin3d::ZERO,
             aspect: wgpu::TextureAspect::All,
         },
-        &bytes,
+        bytes,
         wgpu::TexelCopyBufferLayout {
             offset: 0,
             bytes_per_row: Some(width * RGBA_BPP),

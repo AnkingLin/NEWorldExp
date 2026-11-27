@@ -102,7 +102,7 @@ impl Screen for CreateWorldScreen {
         let mut body_items: Vec<FlexItem> = Vec::new();
         body_items.push(FlexItem::new(Sizer::height(
             MENU_ROW_HEIGHT,
-            Aligned::center(Label::new(&caption)),
+            Aligned::center(Label::new(&caption).heading()),
         )));
         body_items.push(FlexItem::new(Spacer::height(MENU_ROW_SPACING)));
         if let Some(err) = &self.error {
@@ -124,7 +124,10 @@ impl Screen for CreateWorldScreen {
             Flex::row(vec![
                 FlexItem::flex(1.0, Button::new(&back_label).clicked(&mut cancel_clicked)),
                 FlexItem::new(Spacer::width(MENU_COL_SPACING)),
-                FlexItem::flex(1.0, Button::new(&ok_label).clicked(&mut create_clicked)),
+                FlexItem::flex(
+                    1.0,
+                    Button::new(&ok_label).primary().clicked(&mut create_clicked),
+                ),
             ])
             .main_size(MainAxisSize::Max)
             .cross_size(CrossAxisSize::Max),

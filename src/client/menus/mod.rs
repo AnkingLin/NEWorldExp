@@ -94,12 +94,22 @@ pub fn initial_screen_stack(
 pub const MENU_MAX_WIDTH: f32 = 512.0;
 /// Outer padding. Matches `Padding({.left=32,.top=32,.right=32,.bottom=32})`.
 pub const MENU_PADDING: f32 = 32.0;
-/// Standard row height. Matches `Sizer({.max_height = 32})`.
-pub const MENU_ROW_HEIGHT: f32 = 32.0;
-/// Inter-row vertical spacing. Matches `Spacer({.height = 8})`.
-pub const MENU_ROW_SPACING: f32 = 8.0;
-/// Inter-column spacing inside a paired row. Matches `Spacer({.width = 8})`.
-pub const MENU_COL_SPACING: f32 = 8.0;
+/// Standard row height. The C++ original used 32 px; 48 px gives the
+/// custom-painted buttons the vertical padding of a real control and
+/// matches the 17 px control type size (see `ui::theme::CONTROL_SIZE`).
+pub const MENU_ROW_HEIGHT: f32 = 48.0;
+/// Inter-row vertical spacing, widened with the taller rows so the column
+/// keeps the same visual density instead of crowding.
+pub const MENU_ROW_SPACING: f32 = 12.0;
+/// Inter-column spacing inside a paired row.
+pub const MENU_COL_SPACING: f32 = 12.0;
+/// Width of a standalone action button inside the menu column. Full-bleed
+/// 512 px bars read as form rows; insetting them centres the eye on the
+/// label and gives the column a deliberate margin.
+pub const MENU_BUTTON_WIDTH: f32 = 420.0;
+/// Height of the primary call to action — one step taller than ordinary
+/// rows so the screen's main action outranks the rest.
+pub const MENU_CTA_HEIGHT: f32 = 56.0;
 
 /// Snapshot helper: lock `i18n`, copy out a `String` for `key`. Used by
 /// every screen so the menu builder doesn't have to hold the mutex past

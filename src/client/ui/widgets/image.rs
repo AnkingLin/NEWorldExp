@@ -98,6 +98,15 @@ pub struct Image {
     intrinsic: Size,
     fit: BoxFit,
     alignment: Alignment,
+    /// Optional silhouette drop shadow painted behind the fitted image
+    /// rect. Uses the texture's own alpha (tinted black), so artwork with
+    /// transparency casts a real shadow instead of sitting flat on the
+    /// backdrop.
+    drop_shadow: Option<Color32>,
+    /// Optional dark outline drawn behind the artwork, expanded by the given
+    /// number of points. Gives a light wordmark a crisp edge instead of
+    /// letting it dissolve into the backdrop.
+    contour: Option<(f32, Color32)>,
     /// Container size cached by [`Self::layout`] and consumed by
     /// [`Self::show`].
     size: Size,
@@ -112,8 +121,25 @@ impl Image {
             intrinsic: Size::new(width, height),
             fit: BoxFit::default(),
             alignment: Alignment::TopLeft,
+            drop_shadow: None,
+            contour: None,
             size: Size::default(),
         }
+    }
+
+    /// Draw a dark contour around the artwork: the texture is painted once,
+    /// expanded by `width` points and tinted `color`, before the real image.
+    pub fn contour(mut self, width: f32, color: Color32) -> Self {
+        self.contour = Some((width, color));
+        self
+    }
+
+    /// Paint a silhouette drop shadow behind the artwork (texture alpha,
+    /// tinted `color`, offset down). Used by the title screen logo so the
+    /// artwork separates from the blurred backdrop.
+    pub fn drop_shadow(mut self, color: Color32) -> Self {
+        self.drop_shadow = Some(color);
+        self
     }
 
     /// Set the [`BoxFit`] mode. Defaults to [`BoxFit::None`] (mirrors
@@ -176,11 +202,26 @@ impl Element for Image {
             dst_min.y + fitted_container.height,
         );
 
-        ui.painter().image(
-            self.texture,
-            Rect::from_min_max(dst_min, dst_max),
-            Rect::from_min_max(uv_min, uv_max),
-            Color32::WHITE,
-        );
+        let dst = Rect::from_min_max(dst_min, dst_max);
+        let uv = Rect::from_min_max(uv_min, uv_max);
+
+        // Shadow first, so the artwork composites on top of it. Two offset
+        // passes (a slightly expanded faint one, then a tighter one) fake a
+        // soft penumbra without a blur pass — egui's painter can only tint
+        // the texture, so this reuses the artwork's own alpha as a
+        // silhouette.
+        if let Some((width, color)) = self.contour {
+            ui.painter().image(self.texture, dst.expand(width), uv, color);
+        }
+        if let Some(color) = self.drop_shadow {
+            let offset = egui::vec2(0.0, dst.height() * 0.035 + 4.0);
+            let shadow = dst.translate(offset);
+            ui.painter()
+                .image(self.texture, shadow.expand(3.0), uv, crate::client::ui::theme::fade(color, 0.55));
+            ui.painter()
+                .image(self.texture, shadow, uv, crate::client::ui::theme::fade(color, 0.9));
+        }
+
+        ui.painter().image(self.texture, dst, uv, Color32::WHITE);
     }
 }

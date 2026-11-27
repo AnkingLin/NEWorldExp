@@ -60,22 +60,14 @@ impl EguiRenderer {
         // layout matches what the renderer will composite. Subsequent
         // changes flow through [`Self::set_pixels_per_point`].
         context.set_pixels_per_point(scale_factor.max(0.1));
-        // Default to light visuals — out-of-game menus sit on top of the
-        // bright sky-cube background where dark widget chrome blends in
-        // poorly. The user-facing toggle lives in `Config::dark_theme`
-        // and `App::apply_config` re-applies the live setting each
-        // frame, so this initial value only affects the very first
-        // pre-config-load frame.
-        context.set_visuals(egui::Visuals::light());
-        // Disable text selection on `Label` widgets. Static menu text has
-        // no reason to be selectable, and egui's drag-selection (left-down
-        // starts; mouse-up should end) misbehaves in our event flow —
-        // selection keeps following the cursor after release. Turning the
-        // feature off avoids the issue entirely. `TextEdit` widgets keep
-        // their own internal selection (different code path).
-        context.global_style_mut(|style| {
-            style.interaction.selectable_labels = false;
-        });
+        // Install the game's design system (palette, typography scale,
+        // widget chrome). Out-of-game menus sit on top of the bright
+        // sky-cube background, so the light theme is the default; the
+        // user-facing toggle lives in `Config::dark_theme` and
+        // `App::apply_config` re-applies the live setting each frame, so
+        // this initial call only affects the very first pre-config-load
+        // frame.
+        crate::client::ui::theme::apply(&context, false);
         install_unicode_font(&context);
 
         let state = egui_winit::State::new(

@@ -107,7 +107,7 @@ impl Screen for OptionsScreen {
             // Caption.
             FlexItem::new(Sizer::height(
                 MENU_ROW_HEIGHT,
-                Aligned::center(Label::new(&caption)),
+                Aligned::center(Label::new(&caption).heading()),
             )),
             FlexItem::new(Spacer::height(MENU_ROW_SPACING)),
             // Row 1: FOV | mouse sensitivity
@@ -140,7 +140,12 @@ impl Screen for OptionsScreen {
                             .changed(&mut dist_changed),
                     ),
                     FlexItem::new(Spacer::width(MENU_COL_SPACING)),
-                    FlexItem::flex(1.0, Button::new(&render_lbl).clicked(&mut want_render)),
+                    FlexItem::flex(
+                        1.0,
+                        Button::new(&render_lbl)
+                            .chevron()
+                            .clicked(&mut want_render),
+                    ),
                 ])
                 .main_size(MainAxisSize::Max)
                 .cross_size(CrossAxisSize::Max),
@@ -156,7 +161,12 @@ impl Screen for OptionsScreen {
                             .changed(&mut ui_scale_changed),
                     ),
                     FlexItem::new(Spacer::width(MENU_COL_SPACING)),
-                    FlexItem::flex(1.0, Button::new(&lang_lbl).clicked(&mut want_lang)),
+                    FlexItem::flex(
+                        1.0,
+                        Button::new(&lang_lbl)
+                            .chevron()
+                            .clicked(&mut want_lang),
+                    ),
                 ])
                 .main_size(MainAxisSize::Max)
                 .cross_size(CrossAxisSize::Max),

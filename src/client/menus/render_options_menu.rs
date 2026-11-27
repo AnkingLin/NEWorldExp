@@ -86,7 +86,7 @@ impl Screen for RenderOptionsScreen {
             // Caption.
             FlexItem::new(Sizer::height(
                 MENU_ROW_HEIGHT,
-                Aligned::center(Label::new(&caption)),
+                Aligned::center(Label::new(&caption).heading()),
             )),
             FlexItem::new(Spacer::height(MENU_ROW_SPACING)),
             // Row 1: smooth lighting | fancy grass
@@ -117,7 +117,12 @@ impl Screen for RenderOptionsScreen {
             FlexItem::new(Sizer::height(
                 MENU_ROW_HEIGHT,
                 Flex::row(vec![
-                    FlexItem::flex(1.0, Button::new(&shaders_lbl).clicked(&mut want_shaders)),
+                    FlexItem::flex(
+                        1.0,
+                        Button::new(&shaders_lbl)
+                            .chevron()
+                            .clicked(&mut want_shaders),
+                    ),
                     FlexItem::new(Spacer::width(MENU_COL_SPACING)),
                     FlexItem::flex(1.0, Spacer::fill()),
                 ])
