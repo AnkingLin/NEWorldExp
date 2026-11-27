@@ -432,6 +432,56 @@ mod tests {
         );
     }
 
+    /// The creative-inventory category strip is a native
+    /// `egui::Button::selectable` at 15 px with the theme's button padding.
+    /// Return `button_centre - ink_centre` for `全部` in that exact widget.
+    fn creative_tab_label_offset(pixels_per_point: f32, selected: bool) -> f32 {
+        let ctx = egui::Context::default();
+        install_data(&ctx, font_data());
+        ctx.set_pixels_per_point(pixels_per_point);
+        crate::client::ui::theme::apply(&ctx, false);
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0))),
+            ..Default::default()
+        };
+        let mut rect = Rect::NOTHING;
+        let output = ctx.run_ui(input, |ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+            ui.spacing_mut().button_padding = Vec2::new(8.0, 3.0);
+            rect = ui
+                .add(egui::Button::selectable(
+                    selected,
+                    egui::RichText::new("全部").size(15.0),
+                ))
+                .rect;
+        });
+        let mut ink_centre = f32::NAN;
+        for clipped in &output.shapes {
+            if let egui::Shape::Text(text) = &clipped.shape
+                && text.galley.job.text == "全部"
+            {
+                ink_centre = text.pos.y + text.galley.mesh_bounds.center().y;
+            }
+        }
+        rect.center().y - ink_centre
+    }
+
+    #[test]
+    fn creative_category_tab_centres_its_label_at_every_ui_scale() {
+        // Covers ui_scale 1.0 and the game's 1.56 setting at 100 %/125 %
+        // OS DPI, plus the larger factors. Half-pixel rounding at fractional
+        // scales is allowed; a visible vertical drift is not.
+        for ppp in [1.0_f32, 1.25, 1.56, 1.75, 1.95, 2.0, 2.44] {
+            for selected in [true, false] {
+                let offset = creative_tab_label_offset(ppp, selected);
+                assert!(
+                    offset.abs() <= 1.0,
+                    "creative tab label off-centre by {offset} px at ppp {ppp} (selected={selected})"
+                );
+            }
+        }
+    }
+
     #[test]
     fn non_sfnt_input_is_returned_untouched() {
         let garbage = vec![0xDE, 0xAD, 0xBE, 0xEF, 0, 0, 0, 0];
