@@ -49,7 +49,9 @@ Deliberately **not** synchronised in v1:
   and may drift apart over long sessions;
 * inventories and held items are local to each player;
 * slash commands (`/gamemode`, …) affect only the issuing client;
-* entity/mob state (none exist yet).
+* entity/mob state — pigs are simulated locally on every peer and are not
+  synchronised yet; two players standing in the same meadow may see
+  different herds.
 
 Known v1 edges:
 

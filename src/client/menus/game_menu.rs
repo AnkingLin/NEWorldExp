@@ -81,6 +81,10 @@ pub struct GameScreen {
     pub unloaded_chunks: u32,
     /// Chunks with an uploaded mesh. Mirrors `Game::chunk_meshes.len()`.
     pub meshed_chunks: usize,
+    /// Live animals simulated by the game (`Game::entities.len()`).
+    pub entity_count: usize,
+    /// Animals that survived camera frustum culling on the last frame.
+    pub rendered_entities: usize,
     /// Player game-mode-driven flags surfaced in the F3 panel.
     pub creative: bool,
     pub cross_wall: bool,
@@ -139,6 +143,8 @@ impl GameScreen {
             rendered_chunks: 0,
             unloaded_chunks: 0,
             meshed_chunks: 0,
+            entity_count: 0,
+            rendered_entities: 0,
             creative: false,
             cross_wall: false,
             grounded: false,
@@ -377,6 +383,8 @@ impl GameScreen {
                 rendered_chunks: self.rendered_chunks,
                 unloaded_chunks: self.unloaded_chunks,
                 meshed_chunks: self.meshed_chunks,
+                entity_count: self.entity_count,
+                rendered_entities: self.rendered_entities,
                 creative: self.creative,
                 cross_wall: self.cross_wall,
                 grounded: self.grounded,

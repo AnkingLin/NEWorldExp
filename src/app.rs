@@ -683,6 +683,8 @@ impl App {
             game_screen.rendered_chunks = game.last_rendered_chunks;
             game_screen.unloaded_chunks = game.range_loader.unloaded_chunks();
             game_screen.meshed_chunks = game.chunk_meshes.len();
+            game_screen.entity_count = game.entities.len();
+            game_screen.rendered_entities = game.last_rendered_entities;
             game_screen.creative = matches!(
                 player.game_mode(),
                 crate::core::game::player::GameMode::Creative

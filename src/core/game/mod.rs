@@ -9,6 +9,7 @@ pub mod base_blocks;
 pub mod block_update;
 pub mod commands;
 pub mod daylight_cycle;
+pub mod entity;
 pub mod hit_test;
 pub mod player;
 pub mod range_loader;

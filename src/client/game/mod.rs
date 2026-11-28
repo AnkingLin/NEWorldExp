@@ -29,6 +29,8 @@
 //! * a [`Camera`] whose state is pushed in from the player every frame;
 //! * the [`ChunkPipeline`] / [`ParticlePipeline`] / [`DepthTarget`] from `[D]`;
 //! * a [`ParticleSystem`] (block-break particles spawn into it);
+//! * an [`EntityManager`] of animals plus the timed [`EntitySpawner`] and
+//!   the forward [`EntityPipeline`] that draws them;
 //! * a [`CommandRegistry`] populated by [`register_base_commands`];
 //! * the current selection [`Hit`] and the current view-projection matrix
 //!   (used by the HUD to draw a selection outline overlay).
@@ -51,14 +53,16 @@ use crate::client::blocks::{BlockRenderRegistry, BlockTextureRegistry};
 use crate::client::game::base_blocks::register_base_block_visuals;
 use crate::client::render::chunk_rendering::{ChunkMesh, ChunkPipeline};
 use crate::client::render::{
-    CompositionFeatures, CompositionPipeline, DebugShadowPipeline, FrameUniforms, GBuffer,
-    MeshInput, MeshOptions, MeshPipeline, PADDED_SIZE, PADDED_VOLUME, ParticleMesh,
-    ParticlePipeline, PlayerMesh, PlayerPipeline, SelectionPipeline, ShadowMap, ShadowPipeline,
-    UnderwaterPipeline, UniformBuffer, mat4_to_array, padded_index,
+    CompositionFeatures, CompositionPipeline, DebugShadowPipeline, EntityMesh, EntityPipeline,
+    FrameUniforms, GBuffer, MeshInput, MeshOptions, MeshPipeline, PADDED_SIZE, PADDED_VOLUME,
+    ParticleMesh, ParticlePipeline, PlayerMesh, PlayerPipeline, SelectionPipeline, ShadowMap,
+    ShadowPipeline, UnderwaterPipeline, UniformBuffer, mat4_to_array, padded_index,
+    visual_half_extents,
 };
 use crate::core::blocks::{BlockData, BlockFaceMapping, BlockId, BlockRegistry, BlockState};
 use crate::core::game::base_blocks::{BaseBlocks, register_base_blocks};
 use crate::core::game::commands::{CommandRegistry, register_base_commands};
+use crate::core::game::entity::{EntityManager, EntitySpawner, EntityView, SpawnContext};
 use crate::core::game::player::{BlockView, GameMode};
 use crate::core::math::{Aabbd, Aabbf, Frustumf, Vec3d, Vec3i};
 use crate::core::world::{Chunk, World, WorldError, chunk_coord};
@@ -244,6 +248,17 @@ pub struct Game {
     /// other player in the LAN session). Empty in singleplayer.
     pub player_mesh: PlayerMesh,
     pub player_pipeline: PlayerPipeline,
+    /// Living animals (currently pigs), simulated on the fixed 30 Hz tick.
+    /// Singleplayer-only for this round: the LAN protocol does not carry
+    /// mob state yet, so each peer simulates its own local herd.
+    pub entities: EntityManager,
+    /// Timed animal-spawn policy. Ring-spawns small pig herds on nearby
+    /// grass and lets [`EntityManager`] reap the ones that wander off.
+    pub entity_spawner: EntitySpawner,
+    /// Per-frame instanced cuboid buffer for every visible animal.
+    pub entity_mesh: EntityMesh,
+    /// Forward pipeline that draws [`Self::entity_mesh`].
+    pub entity_pipeline: EntityPipeline,
     /// Wireframe outline for the currently-selected block. Drawn as a real
     /// 3-D pass against the world depth buffer, so solid geometry occludes
     /// it correctly and UI elements (egui) sit on top.
@@ -278,6 +293,9 @@ pub struct Game {
     /// "rendered" — distinct from `chunk_meshes.len()` which counts every
     /// uploaded mesh, visible or not.
     pub last_rendered_chunks: usize,
+    /// Number of entities that survived frustum culling on the last
+    /// frame. Surfaced in the F3 debug overlay next to the chunk counts.
+    pub last_rendered_entities: usize,
     /// Chat lines + the time they were posted.
     pub chat_messages: Vec<(String, Instant)>,
     /// `[F3]` — slash-command dispatch table.
@@ -454,6 +472,14 @@ impl Game {
             GBuffer::DEPTH_FORMAT,
             frame_uniforms,
         );
+        // Animal cuboids use their own instance layout (offset / size /
+        // colour / 3×3 basis) so the player avatar pipeline stays untouched.
+        let entity_pipeline = EntityPipeline::new(
+            device,
+            surface_format,
+            GBuffer::DEPTH_FORMAT,
+            frame_uniforms,
+        );
         // Resolve the water atlas layer once at world creation. `face(0)` is
         // the top-face texture index — same as the C++ reference. Falls back
         // to layer 0 if `base_blocks.water` somehow isn't registered (only
@@ -511,6 +537,13 @@ impl Game {
             particle_pipeline,
             player_mesh: PlayerMesh::default(),
             player_pipeline,
+            // World-seed-derived streams make AI decisions reproducible per
+            // world while keeping different worlds distinct. The offsets
+            // decorrelate animal brains from the spawner's candidate picks.
+            entities: EntityManager::new(u64::from(world_seed) ^ 0x0E17_1701_0000_0001),
+            entity_spawner: EntitySpawner::new(u64::from(world_seed) ^ 0x5A17_0E17_0000_0001),
+            entity_mesh: EntityMesh::default(),
+            entity_pipeline,
             selection_pipeline,
             underwater_pipeline,
             sun_dir: time_of_day(0),
@@ -523,6 +556,7 @@ impl Game {
             // cube and would falsely accept everything in the meantime.
             camera_frustum: Frustumf::from_mvp(&cgmath::Matrix4::identity()),
             last_rendered_chunks: 0,
+            last_rendered_entities: 0,
             chat_messages: Vec::new(),
             commands,
             registry: Arc::clone(registry),
@@ -723,6 +757,29 @@ impl Game {
         {
             let view = WorldHitView::new(&self.world, &self.registry, &self.base_blocks);
             self.player.update(&view);
+        }
+
+        // Animals: wander AI + the same swept-AABB physics the player uses.
+        // The shared `WorldHitView` freezes animals whose chunks aren't
+        // resident instead of letting them fall through ungenerated terrain.
+        // The spawner runs on the same fixed tick so herd placement is
+        // frame-rate independent; it ring-spawns around the player and the
+        // manager reaps anything that wanders past its despawn radius.
+        {
+            let view = WorldHitView::new(&self.world, &self.registry, &self.base_blocks);
+            let player_coord = self.player.coord();
+            self.entities.tick(dt, &view, &self.registry, player_coord);
+            self.entity_spawner.tick(
+                dt,
+                &mut self.entities,
+                &SpawnContext {
+                    view: &view,
+                    registry: &self.registry,
+                    base: &self.base_blocks,
+                    player: player_coord,
+                    render_distance_chunks: self.range_loader.render_distance(),
+                },
+            );
         }
 
         // Drain the block-update queue. Mirrors the C++ `update_thread` loop
@@ -1375,6 +1432,30 @@ impl Game {
         }
     }
 
+    /// Build render views for the animals that survive camera-frustum
+    /// culling. Positions are interpolated by `tick_alpha` so 30 Hz physics
+    /// renders smoothly at higher frame rates; the despawn radius already
+    /// bounds the candidate list, so a per-entity AABB test is all that is
+    /// needed here.
+    fn cull_entity_views(&self) -> Vec<EntityView> {
+        self.entities
+            .views(self.tick_alpha)
+            .into_iter()
+            .filter(|view| {
+                // Cull with the visual bounds, not the collision box: the
+                // pig's snout/tail overhang the physics AABB.
+                let (half, height) = visual_half_extents(view.kind);
+                let min = Vector3::new(
+                    view.coord.x as f32 - half,
+                    view.coord.y as f32,
+                    view.coord.z as f32 - half,
+                );
+                let max = min + Vector3::new(half * 2.0, height, half * 2.0);
+                self.camera_frustum.test(&Aabbf::new(min, max))
+            })
+            .collect()
+    }
+
     /// Record the world render into `encoder`, writing into `color_view`.
     /// Both modes follow the same shape: optional shadow pass + opaque
     /// G-buffer + translucent G-buffer + composition + forward
@@ -1408,6 +1489,14 @@ impl Game {
         // Rebuild is a no-op allocation-wise when the session is empty.
         let remote_players = self.remote_player_views();
         self.player_mesh.rebuild(device, &remote_players);
+
+        // Animals — frustum-cull the interpolated entity views, then rebuild
+        // the instanced cuboid buffer. Empty in a freshly loaded world until
+        // the spawner gets a valid grass column; the buffer is dropped in
+        // that case so the draw is skipped.
+        let entity_views = self.cull_entity_views();
+        self.entity_mesh.rebuild(device, &entity_views);
+        self.last_rendered_entities = entity_views.len();
 
         // Pre-cull `chunk_meshes` once per frame — every per-pass loop
         // below iterates the filtered slices instead of the full map.
@@ -1521,6 +1610,10 @@ impl Game {
             // wireframe: opaque bodies with depth writes, so the wireframe
             // and later overlays depth-test against them naturally.
             self.player_pipeline.render(&mut pass, &self.player_mesh);
+            // Animals are drawn with the same depth contract as the player
+            // avatars. Drawing them after particles lets depth testing (not
+            // record order) decide occlusion against block-break debris.
+            self.entity_pipeline.render(&mut pass, &self.entity_mesh);
             // Selection wireframe rides the same depth buffer so terrain
             // occludes it correctly. Pre-underwater so the water tint
             // layers over it the same way the standalone selection
@@ -1561,6 +1654,7 @@ impl Game {
                 player: &mut self.player,
                 queue: &mut self.block_update_queue,
                 daylight: &mut self.daylight_cycle,
+                entities: &mut self.entities,
                 base: &self.base_blocks,
                 registry: &self.registry,
             };

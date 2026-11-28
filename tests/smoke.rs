@@ -150,6 +150,7 @@ fn slash_command_dispatch_through_full_stack() {
     let mut player = Player::default();
     let mut queue = BlockUpdateQueue::new();
     let mut daylight = DaylightCycle::new();
+    let mut entities = neworld::core::game::entity::EntityManager::new(0);
 
     // `/setblock <x> <y> <z> <id>` — exercises argument parsing, world
     // mutation, and the registry dispatch path. The C++ command takes a
@@ -163,6 +164,7 @@ fn slash_command_dispatch_through_full_stack() {
             player: &mut player,
             queue: &mut queue,
             daylight: &mut daylight,
+            entities: &mut entities,
             base: &base,
             registry: &registry,
         };
@@ -182,6 +184,7 @@ fn slash_command_dispatch_through_full_stack() {
             player: &mut player,
             queue: &mut queue,
             daylight: &mut daylight,
+            entities: &mut entities,
             base: &base,
             registry: &registry,
         };
@@ -189,4 +192,62 @@ fn slash_command_dispatch_through_full_stack() {
         assert!(ok, "/help should succeed: {messages:?}");
     }
     assert!(!messages.is_empty(), "/help should produce output");
+
+    // `/spawnpig` — Rust-only animal command: spawns a pig three blocks in
+    // front of the player, on the first solid surface in that column, and
+    // reports it. The simulation and rendering halves have their own unit
+    // tests; this covers the command/entity-manager wiring and the real
+    // `World::block` surface scan.
+    //
+    // Move the player into the loaded chunk window (the world was pumped at
+    // the origin) so `surface_feet_y` actually sees resident chunks instead
+    // of taking its "unloaded column" fallback.
+    // Move the player into the loaded chunk window (the world was pumped at
+    // the origin; the first streamed batch covers chunk x/z 0..2) so
+    // `surface_feet_y` actually sees resident chunks instead of taking its
+    // "unloaded column" fallback.
+    player.set_coord(neworld::core::math::Vec3d::new(0.5, 8.0, 5.0));
+    messages.clear();
+    {
+        let mut ctx = CommandContext {
+            world: &world,
+            player: &mut player,
+            queue: &mut queue,
+            daylight: &mut daylight,
+            entities: &mut entities,
+            base: &base,
+            registry: &registry,
+        };
+        let ok = commands.execute_on("/spawnpig", &mut ctx, &mut messages);
+        assert!(ok, "/spawnpig should succeed: {messages:?}");
+    }
+    assert_eq!(entities.len(), 1, "one pig after one /spawnpig");
+    let pig = entities.iter().next().expect("pig alive");
+    assert_eq!(pig.kind(), neworld::core::game::entity::EntityKind::Pig);
+    // Facing -Z from z = 5.0, the command targets the block column three
+    // blocks ahead: block centre x = 0.5, z = 2.5.
+    assert!((pig.coord().x - 0.5).abs() < 1e-9, "pig on block centre x");
+    assert!(
+        (pig.coord().z - 2.5).abs() < 1e-9,
+        "pig two-three blocks ahead"
+    );
+    // A successful surface scan returns a block top (integers), unlike the
+    // `player.y + 0.05` unloaded/clear fallback.
+    assert!(
+        pig.coord().y.fract().abs() < 1e-9,
+        "surface scan should return a block top, got {}",
+        pig.coord().y
+    );
+    let below = Vec3i::new(
+        pig.coord().x.floor() as i32,
+        pig.coord().y.floor() as i32 - 1,
+        pig.coord().z.floor() as i32,
+    );
+    let below = world.block(below).expect("spawn column must be loaded");
+    assert!(
+        registry.get(below.id).solid,
+        "pig must stand on a solid block, found {:?}",
+        below.id
+    );
+    assert!(!messages.is_empty(), "/spawnpig should report the spawn");
 }

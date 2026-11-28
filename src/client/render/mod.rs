@@ -23,6 +23,8 @@
 //! * [`mesh`] — CPU per-face culled meshing (D1).
 //! * [`mesh_pipeline`] — off-thread mesh worker (F6).
 //! * [`particle_render`] — billboard particle pipeline (D3).
+//! * [`player_rendering`] — instanced box avatars for remote LAN players.
+//! * [`entity_rendering`] — instanced cuboid models for animals.
 //! * [`depth`] — wgpu depth attachment wrapper (D2).
 //! * [`screenshot`] — surface readback to PNG (F4).
 //! * [`egui_renderer`] — egui ↔ wgpu bridge for the UI layer.
@@ -33,6 +35,7 @@ pub mod context;
 pub mod debug_shadow_pipeline;
 pub mod depth;
 pub mod egui_renderer;
+pub mod entity_rendering;
 pub mod gbuffer;
 pub mod menu_background;
 pub mod mesh;
@@ -51,6 +54,7 @@ pub use self::context::Gfx;
 pub use self::debug_shadow_pipeline::DebugShadowPipeline;
 pub use self::depth::DepthTarget;
 pub use self::egui_renderer::EguiRenderer;
+pub use self::entity_rendering::{EntityMesh, EntityPipeline, visual_half_extents};
 pub use self::gbuffer::{GBuffer, GBufferLayer};
 pub use self::menu_background::MenuBackground;
 pub use self::mesh::{

@@ -24,6 +24,7 @@ use crate::core::blocks::BlockRegistry;
 use crate::core::game::base_blocks::BaseBlocks;
 use crate::core::game::block_update::BlockUpdateQueue;
 use crate::core::game::daylight_cycle::DaylightCycle;
+use crate::core::game::entity::EntityManager;
 use crate::core::game::player::Player;
 use crate::core::world::World;
 
@@ -41,6 +42,9 @@ pub struct CommandContext<'a> {
     pub player: &'a mut Player,
     pub queue: &'a mut BlockUpdateQueue,
     pub daylight: &'a mut DaylightCycle,
+    /// Living entities — commands like `/spawnpig` add to this, and future
+    /// entity tools will read/remove from it.
+    pub entities: &'a mut EntityManager,
     pub base: &'a BaseBlocks,
     pub registry: &'a BlockRegistry,
 }
@@ -200,13 +204,14 @@ mod tests {
     }
 
     #[test]
-    fn register_base_commands_registers_exactly_eleven() {
+    fn register_base_commands_registers_exactly_twelve() {
         let mut r = CommandRegistry::new();
         register_base_commands(&mut r);
         // /help, /clear, /kit, /give, /tp, /clearinventory, /suicide,
-        // /setblock, /explode, /time, /gamemode = 11. (C++ also has /tree;
-        // not ported in this round.)
-        assert_eq!(r.entries().count(), 11);
+        // /setblock, /explode, /time, /gamemode, /spawnpig = 12. (C++ also
+        // has /tree; not ported in this round — /spawnpig replaces it as
+        // the one Rust-only base command.)
+        assert_eq!(r.entries().count(), 12);
     }
 
     #[test]

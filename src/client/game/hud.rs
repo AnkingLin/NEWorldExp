@@ -23,6 +23,10 @@ pub struct HudFrame<'a> {
     pub rendered_chunks: usize,
     pub unloaded_chunks: u32,
     pub meshed_chunks: usize,
+    /// Live animals simulated by the game (`Game::entities.len()`).
+    pub entity_count: usize,
+    /// Animals that survived camera frustum culling on the last frame.
+    pub rendered_entities: usize,
     pub creative: bool,
     pub cross_wall: bool,
     pub grounded: bool,
@@ -217,6 +221,13 @@ impl Hud {
                         format!(
                             "chunks {} loaded, {} rendered, {} unloaded, {} meshed",
                             f.chunk_count, f.rendered_chunks, f.unloaded_chunks, f.meshed_chunks
+                        ),
+                    );
+                    line(
+                        ui,
+                        format!(
+                            "entities {} rendered, {} alive",
+                            f.rendered_entities, f.entity_count
                         ),
                     );
                     line(

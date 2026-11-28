@@ -65,6 +65,12 @@ screenshot capture. See [`docs/rust_migration.md`](docs/rust_migration.md)
 for the parity report plus the roadmap for open polish items (greedy
 meshing, smooth lighting, worldgen seed wiring, …).
 
+Pigs now wander the grass: the first animal ships with a small timed
+spawner, a wander/graze brain, swept-AABB physics, and an instanced cuboid
+renderer (`/spawnpig [count]` spawns a test herd). See
+[`docs/entities.md`](docs/entities.md) for the design and the deliberate
+v1 limits (no entity networking or persistence, no combat, no shadows).
+
 ## Multiplayer
 
 NEWorld supports **LAN co-op**: one player opens a world from the in-game
