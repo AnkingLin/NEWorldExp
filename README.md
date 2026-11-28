@@ -64,3 +64,14 @@ streaming, player physics, mouse-driven inventory, async load/save, and
 screenshot capture. See [`docs/rust_migration.md`](docs/rust_migration.md)
 for the parity report plus the roadmap for open polish items (greedy
 meshing, smooth lighting, worldgen seed wiring, …).
+
+## Multiplayer
+
+NEWorld supports **LAN co-op**: one player opens a world from the in-game
+pause menu (**Open to LAN**), and others join it from the title screen's
+**Multiplayer** screen with the host's address. Players see each other as
+box avatars with nametags, share block edits and chat, and stream in the
+host's already-modified chunks when joining an established world. See
+[`docs/multiplayer.md`](docs/multiplayer.md) for the protocol, sync scope
+(v1 keeps inventories local and lets random ticks diverge), firewall notes,
+and the security model (trusted LAN only, no authentication).

@@ -29,6 +29,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use parking_lot::Mutex;
+
 use crate::core::blocks::BlockData;
 use crate::core::math::{Vec3i, Vec3u};
 
@@ -161,6 +163,10 @@ pub struct WriteTxn {
     /// LSN here, regardless of whether the originating world is
     /// still around (it always is, in practice).
     lsn_counter: Arc<AtomicU64>,
+    /// Cloned from `World` at begin time. Every chunk this txn commits
+    /// into is recorded here so a LAN host can later tell clients which
+    /// chunks differ from generated terrain.
+    modified: Arc<Mutex<std::collections::HashSet<Vec3i>>>,
 }
 
 impl WriteTxn {
@@ -214,6 +220,7 @@ impl WriteTxn {
             return;
         }
         let lsn = self.lsn_counter.fetch_add(1, Ordering::AcqRel);
+        let mut touched = Vec::with_capacity(drained.len());
         for (cc, writes) in drained {
             let Some(entry) = self.entry_mut(cc) else {
                 debug_assert!(false, "buffered write for coord without entry");
@@ -223,6 +230,11 @@ impl WriteTxn {
                 *entry.guard.data.block_mut(bcoord) = data;
             }
             entry.guard.commit_lsn = lsn;
+            touched.push(cc);
+        }
+        if !touched.is_empty() {
+            let mut modified = self.modified.lock();
+            modified.extend(touched);
         }
     }
 }
@@ -270,6 +282,7 @@ pub(super) fn begin_write_sync(world: &World, set: WorkingSet) -> Result<WriteTx
         entries,
         buffered: HashMap::new(),
         lsn_counter: world.lsn_counter(),
+        modified: world.modified_set(),
     })
 }
 

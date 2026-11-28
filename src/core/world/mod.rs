@@ -148,6 +148,13 @@ pub struct World {
     /// correct if that ever changes. Unloading a chunk removes its
     /// coord, so the set stays bounded by the resident count.
     mesh_dirty: Mutex<HashSet<Vec3i>>,
+    /// Chunk coords that differ from pristine terrain generation: every
+    /// chunk a committed [`WriteTxn`] touched. Shared with live write
+    /// transactions (they insert at commit time) and persisted next to
+    /// the chunk store as `netdirty.bin`, so a LAN host can tell a
+    /// joining client exactly which chunks it must download a snapshot
+    /// of instead of regenerating locally.
+    modified: Arc<Mutex<HashSet<Vec3i>>>,
 }
 
 impl World {
@@ -159,6 +166,7 @@ impl World {
         let dir = root.join("worlds").join(&name);
         std::fs::create_dir_all(&dir)?;
         let store = Store::open_at(&dir.join("chunks.db"))?;
+        let modified = Arc::new(Mutex::new(load_modified(&dir)));
         Ok(Self {
             name,
             dir,
@@ -169,6 +177,7 @@ impl World {
             chunks: DashMap::new(),
             next_lsn: Arc::new(AtomicU64::new(1)),
             mesh_dirty: Mutex::new(HashSet::new()),
+            modified,
         })
     }
 
@@ -205,6 +214,11 @@ impl World {
 
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    /// Terrain-generation seed this world was created with.
+    pub fn seed(&self) -> u32 {
+        self.metadata.seed
     }
 
     // ---- chunk presence / iteration -------------------------------------
@@ -250,6 +264,12 @@ impl World {
         Arc::clone(&self.next_lsn)
     }
 
+    /// Hand out a clone of the modified-chunk set — `WriteTxn` records
+    /// every chunk it commits into it.
+    pub(super) fn modified_set(&self) -> Arc<Mutex<HashSet<Vec3i>>> {
+        Arc::clone(&self.modified)
+    }
+
     // ---- transactional read/write entry points --------------------------
 
     pub fn begin_read_txn_sync(
@@ -276,6 +296,90 @@ impl World {
         let cc = chunk_coord(coord);
         let txn = self.begin_read_txn_sync(WorkingSet::Single(cc)).ok()?;
         txn.read(coord).ok()
+    }
+
+    // ---- multiplayer chunk replication ----------------------------------
+
+    /// Internal names of this world's canonical block ids (index =
+    /// canonical id). A joining client uses this to translate chunk
+    /// snapshots from the host's id space into its own.
+    pub fn block_names(&self) -> Vec<String> {
+        self.metadata.block_mapping.clone()
+    }
+
+    /// Every chunk coord that has been written since the world was
+    /// created (persisted across sessions in `netdirty.bin`).
+    pub fn modified_chunks(&self) -> Vec<Vec3i> {
+        let set = self.modified.lock();
+        let mut out: Vec<Vec3i> = set.iter().copied().collect();
+        out.sort_by_key(|c| (c.x, c.y, c.z));
+        out
+    }
+
+    /// Number of modified chunks without materialising the list.
+    pub fn modified_chunk_count(&self) -> usize {
+        self.modified.lock().len()
+    }
+
+    /// Explicitly mark `ccoord` as differing from generated terrain.
+    /// Normally called by [`WriteTxn::commit`]; exposed so a client can
+    /// record chunks it adopted from a host snapshot.
+    pub fn mark_chunk_modified(&self, ccoord: Vec3i) {
+        self.modified.lock().insert(ccoord);
+    }
+
+    /// Whether `ccoord` is known to differ from pristine generation.
+    pub fn is_chunk_modified(&self, ccoord: Vec3i) -> bool {
+        self.modified.lock().contains(&ccoord)
+    }
+
+    /// Whether the on-disk store holds a copy of `ccoord` (loaded or
+    /// not).
+    pub fn has_stored_chunk(&self, ccoord: Vec3i) -> Result<bool, WorldError> {
+        self.store.contains(ccoord)
+    }
+
+    /// Snapshot one resident chunk in this world's *canonical* id space
+    /// (`ChunkData::package_to` output). Returns `None` when the chunk
+    /// is not resident.
+    pub fn package_chunk_canonical(&self, ccoord: Vec3i) -> Option<Vec<u8>> {
+        let chunk = self.chunks.get(&ccoord).map(|r| Arc::clone(r.value()))?;
+        let lease = chunk.try_acquire_lease()?;
+        let guard = lease.chunk().read_owned();
+        Some(guard.data.package_to(&self.chunk_save_table))
+    }
+
+    /// Replace a resident chunk's contents from a canonical snapshot
+    /// produced by [`Self::package_chunk_canonical`] on the host.
+    ///
+    /// `canonical_to_current` translates the snapshot's canonical block
+    /// ids into this world's ids (see [`Self::block_names`]); pass an
+    /// empty slice for an identity mapping. Returns `Ok(false)` when the
+    /// chunk is not resident so the caller can retry once it loads.
+    pub fn install_chunk_canonical(
+        &self,
+        ccoord: Vec3i,
+        bytes: &[u8],
+        canonical_to_current: &[BlockId],
+    ) -> Result<bool, WorldError> {
+        let Some(chunk) = self.chunks.get(&ccoord).map(|r| Arc::clone(r.value())) else {
+            return Ok(false);
+        };
+        let Some(lease) = chunk.try_acquire_lease() else {
+            return Ok(false);
+        };
+        let mut data = ChunkData::default();
+        data.unpackage_from(bytes, canonical_to_current)?;
+        {
+            let mut guard = lease.chunk().write_owned();
+            guard.data = data;
+            guard.commit_lsn = self.next_lsn();
+        }
+        self.modified.lock().insert(ccoord);
+        // Mesh dirty for the chunk and its 26 neighbours: face culling
+        // and lighting cross chunk borders.
+        self.mark_neighbour_chunks_updated(ccoord);
+        Ok(true)
     }
 
     // ---- chunk load / unload --------------------------------------------
@@ -395,6 +499,7 @@ impl World {
         }
         self.store.flush()?;
         self.metadata.save_to(&self.dir.join("world.dat"))?;
+        save_modified(&self.dir, &self.modified.lock())?;
         Ok(())
     }
 
@@ -488,4 +593,89 @@ impl World {
             }
         }
     }
+}
+
+// ----------------------------------------------------------------------
+//   Modified-chunk sidecar (`netdirty.bin`)
+// ----------------------------------------------------------------------
+
+/// File beside `chunks.db` listing chunks that differ from generated
+/// terrain. Binary layout:
+///
+/// ```text
+/// magic   u32 LE   "NEWM"
+/// version u32 LE
+/// count   u32 LE
+/// coords  count × (i32 x, i32 y, i32 z)
+/// ```
+const MODIFIED_FILE: &str = "netdirty.bin";
+const MODIFIED_MAGIC: u32 = 0x4E45_574D;
+const MODIFIED_VERSION: u32 = 1;
+const MODIFIED_HEADER: usize = 12;
+const MODIFIED_RECORD: usize = 12;
+/// Sanity cap — a save with more modified chunks than this is corrupt.
+const MODIFIED_MAX_RECORDS: usize = 4_000_000;
+
+fn load_modified(dir: &Path) -> HashSet<Vec3i> {
+    let path = dir.join(MODIFIED_FILE);
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return HashSet::new(),
+        Err(err) => {
+            tracing::warn!(?path, error = %err, "modified-chunk sidecar unreadable");
+            return HashSet::new();
+        }
+    };
+    if bytes.len() < MODIFIED_HEADER {
+        tracing::warn!(?path, len = bytes.len(), "modified-chunk sidecar truncated");
+        return HashSet::new();
+    }
+    let magic = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let version = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+    let count = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
+    if magic != MODIFIED_MAGIC || version != MODIFIED_VERSION {
+        tracing::warn!(
+            ?path,
+            magic,
+            version,
+            "modified-chunk sidecar version mismatch"
+        );
+        return HashSet::new();
+    }
+    if count > MODIFIED_MAX_RECORDS || bytes.len() != MODIFIED_HEADER + count * MODIFIED_RECORD {
+        tracing::warn!(?path, count, "modified-chunk sidecar length mismatch");
+        return HashSet::new();
+    }
+    let mut set = HashSet::with_capacity(count);
+    for chunk in bytes[MODIFIED_HEADER..]
+        .as_chunks::<{ MODIFIED_RECORD }>()
+        .0
+        .iter()
+    {
+        set.insert(Vec3i::new(
+            i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]),
+            i32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]),
+            i32::from_le_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]),
+        ));
+    }
+    set
+}
+
+fn save_modified(dir: &Path, set: &HashSet<Vec3i>) -> Result<(), WorldError> {
+    let mut coords: Vec<Vec3i> = set.iter().copied().collect();
+    coords.sort_by_key(|c| (c.x, c.y, c.z));
+    let mut bytes = Vec::with_capacity(MODIFIED_HEADER + coords.len() * MODIFIED_RECORD);
+    bytes.extend_from_slice(&MODIFIED_MAGIC.to_le_bytes());
+    bytes.extend_from_slice(&MODIFIED_VERSION.to_le_bytes());
+    bytes.extend_from_slice(&(coords.len() as u32).to_le_bytes());
+    for coord in coords {
+        bytes.extend_from_slice(&coord.x.to_le_bytes());
+        bytes.extend_from_slice(&coord.y.to_le_bytes());
+        bytes.extend_from_slice(&coord.z.to_le_bytes());
+    }
+    let path = dir.join(MODIFIED_FILE);
+    let tmp = dir.join("netdirty.tmp");
+    std::fs::write(&tmp, &bytes)?;
+    std::fs::rename(&tmp, &path)?;
+    Ok(())
 }

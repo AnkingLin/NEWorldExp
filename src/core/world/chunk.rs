@@ -187,7 +187,7 @@ impl ChunkData {
             for (cell, slot) in self
                 .0
                 .iter()
-                .zip(scratch.body.chunks_exact_mut(BlockData::ENCODED_LEN))
+                .zip(scratch.body.as_chunks_mut::<{ BlockData::ENCODED_LEN }>().0)
             {
                 let mut translated = *cell;
                 if !identity {

@@ -40,17 +40,21 @@ pub mod create_world_menu;
 pub mod game_menu;
 pub mod language_menu;
 pub mod main_menu;
+pub mod multiplayer_menu;
 pub mod options_menu;
 pub mod render_options_menu;
 pub mod screen;
 pub mod shader_options_menu;
 pub mod world_menu;
 
-pub use action::{WorldAction, WorldActionQueue, default_worlds_root};
+pub use action::{
+    PendingJoin, PendingJoinQueue, WorldAction, WorldActionQueue, default_worlds_root,
+};
 pub use create_world_menu::CreateWorldScreen;
-pub use game_menu::GameScreen;
+pub use game_menu::{GameScreen, NetUiAction};
 pub use language_menu::LanguageScreen;
 pub use main_menu::TitleScreen;
+pub use multiplayer_menu::MultiplayerScreen;
 pub use options_menu::OptionsScreen;
 pub use render_options_menu::RenderOptionsScreen;
 pub use screen::{Screen, ScreenStack, Transition};
@@ -71,6 +75,7 @@ pub fn initial_screen_stack(
     i18n: Arc<Mutex<I18n>>,
     worlds_root: PathBuf,
     actions: Arc<WorldActionQueue>,
+    joins: Arc<PendingJoinQueue>,
     title_icon: egui::TextureId,
     title_icon_size: (u32, u32),
 ) -> ScreenStack {
@@ -80,6 +85,7 @@ pub fn initial_screen_stack(
         i18n,
         worlds_root,
         actions,
+        joins,
         title_icon,
         title_icon_size,
     )));

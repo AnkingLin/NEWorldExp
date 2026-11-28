@@ -45,6 +45,13 @@ impl Store {
         Ok(value.map(|ivec| ivec.to_vec()))
     }
 
+    /// Whether any bytes are stored for `ccoord`, without materialising
+    /// them. Used by the LAN host to decide whether a modified chunk can
+    /// be served from disk before replying to a snapshot request.
+    pub fn contains(&self, ccoord: Vec3i) -> Result<bool, WorldError> {
+        Ok(self.db.contains_key(Self::key(ccoord))?)
+    }
+
     /// Writes raw bytes for a chunk coord.
     pub fn save(&self, ccoord: Vec3i, data: &[u8]) -> Result<(), WorldError> {
         self.db.insert(Self::key(ccoord), data)?;

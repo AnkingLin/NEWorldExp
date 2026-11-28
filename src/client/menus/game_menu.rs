@@ -34,17 +34,29 @@ use super::{
     OptionsScreen, t,
 };
 use crate::client::blocks::BlockRenderRegistry;
-use crate::client::game::hud::{Hud, HudFrame};
+use crate::client::game::RemotePlayerView;
+use crate::client::game::hud::{Hud, HudFrame, NetPanel};
 use crate::client::game::inventory::Inventory;
 use crate::config::Config;
 use crate::core::blocks::BlockRegistry;
 use crate::core::game::player::Player;
+use crate::core::net::session::{NetHudInfo, NetRole};
 use crate::globalization::I18n;
 use crate::ui;
 use crate::ui::widgets::{
     Aligned, Alignment, Button, CrossAxisSize, Flex, FlexItem, Label, MainAxisAlignment,
     MainAxisSize, Padding, Sizer, Spacer,
 };
+
+/// Pause-menu multiplayer command, applied by the app after the screen
+/// tick (the screen has no `Game` reference to call it directly).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetUiAction {
+    /// "Open to LAN": bind the configured port and start hosting.
+    OpenLan,
+    /// Drop the current session (host server or client connection).
+    CloseSession,
+}
 
 /// The in-game screen shown during gameplay.
 ///
@@ -90,6 +102,15 @@ pub struct GameScreen {
     pub chat_history: Vec<String>,
     pub hud: Hud,
     pub inventory: Inventory,
+    /// Last synced multiplayer status (`None` in singleplayer). The app
+    /// copies this from the live `Game` before [`Self::tick`].
+    pub net: Option<NetHudInfo>,
+    /// Remote bodies for nametags (copied from the live `Game`).
+    pub remote_players: Vec<RemotePlayerView>,
+    /// Column-major view-projection for nametag projection.
+    pub view_proj: [[f32; 4]; 4],
+    /// Pending pause-menu multiplayer command, drained by the app.
+    net_action: Option<NetUiAction>,
     /// Shared with `App` and the menu screens. Forwarded into
     /// `OptionsScreen` so settings tweaks edit the live config.
     config: Arc<Mutex<Config>>,
@@ -132,10 +153,24 @@ impl GameScreen {
             chat_history: Vec::new(),
             hud: Hud::default(),
             inventory: Inventory::default(),
+            net: None,
+            remote_players: Vec::new(),
+            view_proj: [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+            net_action: None,
             config,
             i18n,
             actions,
         }
+    }
+
+    /// Take the pending multiplayer command, if any.
+    pub fn take_net_action(&mut self) -> Option<NetUiAction> {
+        self.net_action.take()
     }
 
     /// Drive one frame of the in-game UI. Returns the same [`Transition`]
@@ -193,12 +228,37 @@ impl GameScreen {
             let back_lbl = t(&self.i18n, "NEWorld.pause.back");
             let continue_lbl = t(&self.i18n, "NEWorld.pause.continue");
             let options_lbl = t(&self.i18n, "NEWorld.main.options");
+            let open_lan_lbl = t(&self.i18n, "NEWorld.mp.open");
+            let close_net_lbl = t(&self.i18n, "NEWorld.mp.close");
+            let hosting_tpl = t(&self.i18n, "NEWorld.mp.hosting_line");
+            let connected_tpl = t(&self.i18n, "NEWorld.mp.connected_line");
+            let disconnected_tpl = t(&self.i18n, "NEWorld.mp.disconnected_line");
 
             let mut want_resume = false;
             let mut want_options = false;
             let mut want_leave = false;
+            let mut want_net: Option<NetUiAction> = None;
 
-            let body = Flex::column(vec![
+            // Multiplayer status + one toggle button. Singleplayer shows
+            // "Open to LAN"; a live or dropped session shows "Close".
+            let net_status: Option<String> = self.net.as_ref().map(|info| {
+                if let Some(reason) = &info.disconnected {
+                    disconnected_tpl.replace("{0}", reason)
+                } else if info.role == NetRole::Host {
+                    hosting_tpl.replace("{0}", &info.address)
+                } else {
+                    connected_tpl.replace("{0}", &info.address)
+                }
+            });
+            let net_connected = self.net.as_ref().is_some_and(|info| info.connected);
+            let net_button_label = if net_connected || self.net.is_some() {
+                &close_net_lbl
+            } else {
+                &open_lan_lbl
+            };
+            let mut net_clicked = false;
+
+            let mut rows: Vec<FlexItem> = vec![
                 FlexItem::new(Sizer::height(
                     MENU_ROW_HEIGHT,
                     Aligned::center(Label::new(&caption).heading()),
@@ -211,25 +271,39 @@ impl GameScreen {
                         .clicked(&mut want_resume),
                 )),
                 FlexItem::new(Spacer::height(MENU_ROW_SPACING)),
-                FlexItem::new(Sizer::height(
+            ];
+            if let Some(status) = &net_status {
+                rows.push(FlexItem::new(Sizer::height(
                     MENU_ROW_HEIGHT,
-                    Flex::row(vec![
-                        FlexItem::flex(1.0, Button::new(&back_lbl).clicked(&mut want_leave)),
-                        FlexItem::new(Spacer::width(MENU_COL_SPACING)),
-                        FlexItem::flex(
-                            1.0,
-                            Button::new(&options_lbl)
-                                .chevron()
-                                .clicked(&mut want_options),
-                        ),
-                    ])
-                    .main_size(MainAxisSize::Max)
-                    .cross_size(CrossAxisSize::Max),
-                )),
-            ])
-            .main_size(MainAxisSize::Max)
-            .main_align(MainAxisAlignment::Center)
-            .cross_size(CrossAxisSize::Max);
+                    Aligned::center(Label::new(status)),
+                )));
+                rows.push(FlexItem::new(Spacer::height(MENU_ROW_SPACING)));
+            }
+            rows.push(FlexItem::new(Sizer::height(
+                MENU_ROW_HEIGHT,
+                Button::new(net_button_label).clicked(&mut net_clicked),
+            )));
+            rows.push(FlexItem::new(Spacer::height(MENU_ROW_SPACING)));
+            rows.push(FlexItem::new(Sizer::height(
+                MENU_ROW_HEIGHT,
+                Flex::row(vec![
+                    FlexItem::flex(1.0, Button::new(&back_lbl).clicked(&mut want_leave)),
+                    FlexItem::new(Spacer::width(MENU_COL_SPACING)),
+                    FlexItem::flex(
+                        1.0,
+                        Button::new(&options_lbl)
+                            .chevron()
+                            .clicked(&mut want_options),
+                    ),
+                ])
+                .main_size(MainAxisSize::Max)
+                .cross_size(CrossAxisSize::Max),
+            )));
+
+            let body = Flex::column(rows)
+                .main_size(MainAxisSize::Max)
+                .main_align(MainAxisAlignment::Center)
+                .cross_size(CrossAxisSize::Max);
 
             let root = Aligned::new(
                 Alignment::TopCenter,
@@ -238,7 +312,17 @@ impl GameScreen {
 
             ui::show(ctx, root);
 
-            if want_resume {
+            if net_clicked {
+                want_net = Some(if net_connected || self.net.is_some() {
+                    NetUiAction::CloseSession
+                } else {
+                    NetUiAction::OpenLan
+                });
+            }
+
+            if let Some(action) = want_net {
+                self.net_action = Some(action);
+            } else if want_resume {
                 self.paused = false;
             } else if want_options {
                 transition = Transition::Push(Box::new(OptionsScreen::new(
@@ -254,6 +338,34 @@ impl GameScreen {
             // and (when open) the full inventory. The selection
             // wireframe runs as a real 3-D pass via `SelectionPipeline`
             // — see `Game::record_world_pass`.
+            let net_panel: Option<NetPanel> = self.net.as_ref().map(|info| {
+                let title = if info.connected {
+                    if info.role == NetRole::Host {
+                        t(&self.i18n, "NEWorld.mp.hosting")
+                    } else {
+                        t(&self.i18n, "NEWorld.mp.online")
+                    }
+                } else {
+                    t(&self.i18n, "NEWorld.mp.disconnected")
+                };
+                let mut players = Vec::with_capacity(info.players.len() + 1);
+                players.push(format!(
+                    "{} ({})",
+                    info.self_name,
+                    t(&self.i18n, "NEWorld.mp.you")
+                ));
+                players.extend(info.players.iter().cloned());
+                let address = if let Some(reason) = &info.disconnected {
+                    format!("{}: {reason}", info.address)
+                } else {
+                    info.address.clone()
+                };
+                NetPanel {
+                    title,
+                    address,
+                    players,
+                }
+            });
             let history: Vec<&str> = self.chat_history.iter().map(String::as_str).collect();
             let frame = HudFrame {
                 camera_pos: self.camera_pos,
@@ -277,6 +389,9 @@ impl GameScreen {
                 show_shadow_map: self.show_shadow_map,
                 backend: self.backend,
                 chat_history: &history,
+                view_proj: self.view_proj,
+                remote_players: &self.remote_players,
+                net_panel: net_panel.as_ref(),
             };
             self.hud.render(ctx, &frame);
             self.inventory.render(

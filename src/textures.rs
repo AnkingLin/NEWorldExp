@@ -409,7 +409,7 @@ fn erode_silhouette_rim(bytes: &mut [u8], width: u32, height: u32) {
         }
     }
 
-    for (i, px) in bytes.chunks_exact_mut(4).enumerate() {
+    for (i, px) in bytes.as_chunks_mut::<4>().0.iter_mut().enumerate() {
         let old = px[3];
         let new = new_alpha[i];
         if new == old {
@@ -460,7 +460,7 @@ fn premultiply_glow_fringe(bytes: &mut [u8], width: u32, height: u32) {
         }
     }
 
-    for (i, px) in bytes.chunks_exact_mut(4).enumerate() {
+    for (i, px) in bytes.as_chunks_mut::<4>().0.iter_mut().enumerate() {
         if !fringe[i] {
             continue;
         }

@@ -35,8 +35,8 @@ use winit::window::{CursorGrabMode, Fullscreen, Window, WindowAttributes, Window
 
 use crate::client::game::{Game, build_block_registry};
 use crate::client::menus::{
-    GameScreen, ScreenStack, Transition, WorldAction, WorldActionQueue, default_worlds_root,
-    initial_screen_stack,
+    GameScreen, NetUiAction, PendingJoinQueue, ScreenStack, Transition, WorldAction,
+    WorldActionQueue, default_worlds_root, initial_screen_stack,
 };
 use crate::client::render::{
     EguiRenderer, FrameUniforms, Gfx, MenuBackground, Screenshot, UniformBuffer,
@@ -108,6 +108,10 @@ struct AppState {
     /// Mailbox for cross-screen world-lifecycle requests. Drained at the
     /// start of each frame by [`App::process_world_actions`].
     world_actions: Arc<WorldActionQueue>,
+    /// Handoff slot for a client connection that completed the
+    /// multiplayer handshake. The multiplayer screen writes here, then
+    /// submits [`WorldAction::JoinClient`].
+    pending_joins: Arc<PendingJoinQueue>,
     /// Mirrors `game.is_some()` so the title screen can show "Back to Game"
     /// only when there's actually a game to return to.
     game_loaded: Arc<AtomicBool>,
@@ -298,6 +302,9 @@ impl App {
                         tracing::info!(name, "world deleted");
                     }
                 }
+                WorldAction::JoinClient => {
+                    Self::enter_multiplayer_client(state);
+                }
             }
         }
     }
@@ -358,6 +365,123 @@ impl App {
         }
     }
 
+    /// Apply a pause-menu multiplayer command (opening / closing the LAN
+    /// session). Runs on the game thread because it owns the `NetServer` /
+    /// `NetClient` handles.
+    fn apply_net_action(state: &mut AppState, action: NetUiAction) {
+        let Some(game) = state.game.as_mut() else {
+            return;
+        };
+        let (name, port) = state
+            .config
+            .lock()
+            .map(|cfg| (cfg.player_name.clone(), cfg.mp_port))
+            .unwrap_or_else(|_| ("Player".to_owned(), crate::core::net::DEFAULT_PORT));
+        match action {
+            NetUiAction::OpenLan => match game.start_lan_host(port, &name) {
+                Ok(address) => {
+                    let message = crate::client::menus::t(&state.i18n, "NEWorld.mp.host_started")
+                        .replace("{0}", &address);
+                    if !message.is_empty() {
+                        game.push_chat(message);
+                    }
+                    tracing::info!(address, "LAN session opened from pause menu");
+                }
+                Err(err) => {
+                    let template = crate::client::menus::t(&state.i18n, "NEWorld.mp.host_failed");
+                    let message = if template.is_empty() {
+                        format!("Could not open to LAN: {err}")
+                    } else {
+                        template.replace("{0}", &err.to_string())
+                    };
+                    game.push_chat(message);
+                    tracing::warn!(error = %err, "failed to open LAN session");
+                }
+            },
+            NetUiAction::CloseSession => {
+                game.leave_lan();
+                tracing::info!("multiplayer session closed from pause menu");
+            }
+        }
+    }
+
+    /// Build a client `Game` from the handshake parked by the multiplayer
+    /// screen, attach the connection, and enter the world.
+    fn enter_multiplayer_client(state: &mut AppState) {
+        let Some(join) = state.pending_joins.take() else {
+            tracing::warn!("JoinClient action without a pending connection");
+            return;
+        };
+        if state.game.is_some() {
+            Self::leave_world_to_title(state);
+        }
+
+        let welcome = join.welcome;
+        let address = join.client.remote_addr();
+        // Fresh local cache per (server, seed): the host is authoritative
+        // for modified chunks, so stale copies from an earlier session
+        // would never be repaired.
+        let world_name = multiplayer_world_name(address, welcome.seed);
+        if let Err(err) = crate::core::world::World::delete_at(&state.worlds_root, &world_name) {
+            tracing::warn!(error = %err, world_name, "failed to clear cached multiplayer world");
+        }
+
+        let render_distance = state.config.lock().map(|c| c.render_distance).unwrap_or(8);
+        let built = Game::new(
+            state.gfx.device(),
+            state.gfx.queue(),
+            state.gfx.surface_format(),
+            state.gfx.surface_size(),
+            &state.registry,
+            &state.render_registry,
+            state.base_blocks,
+            &state.frame_uniforms,
+            &state.atlases,
+            render_distance,
+            &state.worlds_root,
+            world_name.clone(),
+            welcome.seed,
+        );
+        let mut game = match built {
+            Ok(game) => game,
+            Err(err) => {
+                tracing::error!(error = %err, "failed to create multiplayer world");
+                return;
+            }
+        };
+        if let Err(err) = game.attach_client(join.client, welcome) {
+            tracing::error!(error = %err, "failed to attach multiplayer client");
+            return;
+        }
+
+        let joined = crate::client::menus::t(&state.i18n, "NEWorld.mp.joined")
+            .replace("{0}", &address.to_string());
+        if !joined.is_empty() {
+            game.push_chat(joined);
+        }
+
+        state.game = Some(game);
+        let mut gs = GameScreen::new(
+            Arc::clone(&state.config),
+            Arc::clone(&state.i18n),
+            Arc::clone(&state.world_actions),
+        );
+        gs.backend = backend_label(state.gfx.adapter().get_info().backend);
+        state.game_screen = Some(gs);
+        state.screen_stack = ScreenStack::new();
+        state.game_loaded.store(true, Ordering::Relaxed);
+        state.tick_accumulator = 0.0;
+        state.last_tick = Instant::now();
+        tracing::info!(%address, world = %world_name, "joined multiplayer world");
+
+        // Persist the last-used address / display name for next launch.
+        if let Ok(cfg) = state.config.lock()
+            && let Err(err) = cfg.save_to(&Self::config_path())
+        {
+            tracing::warn!(error = %err, "failed to save options after joining");
+        }
+    }
+
     /// Save the current world (if any) and drop both `game` and
     /// `game_screen`. Push a fresh title screen so the user lands somewhere.
     fn leave_world_to_title(state: &mut AppState) {
@@ -378,6 +502,7 @@ impl App {
             Arc::clone(&state.i18n),
             state.worlds_root.clone(),
             Arc::clone(&state.world_actions),
+            Arc::clone(&state.pending_joins),
             state.title_icon,
             state.title_icon_size,
         );
@@ -584,6 +709,9 @@ impl App {
                 .into_iter()
                 .map(str::to_owned)
                 .collect();
+            game_screen.net = game.net_hud_info();
+            game_screen.remote_players = game.remote_player_views();
+            game_screen.view_proj = game.last_view_proj;
         }
 
         // Belt-and-suspenders: any path that mutated `state.window`'s size
@@ -595,6 +723,7 @@ impl App {
 
         // ---------- tick UI (game screen or menu stack) ----------
         let ctx = state.egui_renderer.context();
+        let mut net_action = None;
         if state.screen_stack.is_empty() {
             // In-game (or no game and no menu — but the latter shouldn't
             // happen). Tick the game screen if it exists. The screen needs
@@ -617,6 +746,7 @@ impl App {
                     }
                     _ => {}
                 }
+                net_action = game_screen.take_net_action();
             }
         } else {
             // Menus overlaying the game (or sitting on top of nothing). Tick
@@ -627,6 +757,9 @@ impl App {
                 state.exit_requested = true;
                 return true;
             }
+        }
+        if let Some(action) = net_action {
+            Self::apply_net_action(state, action);
         }
 
         // ---------- chat dispatch (F3) ----------
@@ -841,6 +974,18 @@ fn backend_label(backend: wgpu::Backend) -> &'static str {
     }
 }
 
+/// Local cache directory name for a multiplayer world: derived from the
+/// host address and its seed, sanitized to the `[A-Za-z0-9_-]` alphabet
+/// `World::new_at` / the world list tolerate on every OS.
+fn multiplayer_world_name(address: std::net::SocketAddr, seed: u32) -> String {
+    let tag: String = address
+        .to_string()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    format!("{}{tag}_{seed:08x}", crate::core::net::CLIENT_WORLD_PREFIX)
+}
+
 /// Build the output path for a new F2 screenshot:
 /// `screenshots/screenshot_<unix_seconds>.png`. Avoids the `chrono`
 /// dependency by using `SystemTime`.
@@ -1017,6 +1162,7 @@ impl ApplicationHandler for App {
         let _ = block_textures;
 
         let world_actions = WorldActionQueue::new();
+        let pending_joins = PendingJoinQueue::new();
         let game_loaded = Arc::new(AtomicBool::new(false));
         let worlds_root = default_worlds_root();
 
@@ -1042,6 +1188,7 @@ impl ApplicationHandler for App {
             Arc::clone(&i18n),
             worlds_root.clone(),
             Arc::clone(&world_actions),
+            Arc::clone(&pending_joins),
             title_icon,
             (title_icon_w, title_icon_h),
         );
@@ -1075,6 +1222,7 @@ impl ApplicationHandler for App {
             last_vsync: initial_vsync,
             exit_requested: false,
             world_actions,
+            pending_joins,
             game_loaded,
             worlds_root,
             registry,

@@ -38,6 +38,7 @@ pub mod menu_background;
 pub mod mesh;
 pub mod mesh_pipeline;
 pub mod particle_render;
+pub mod player_rendering;
 pub mod screenshot;
 pub mod selection;
 pub mod shadow;
@@ -58,6 +59,7 @@ pub use self::mesh::{
 };
 pub use self::mesh_pipeline::{MeshDone, MeshPipeline, MeshRequest};
 pub use self::particle_render::{ParticleMesh, ParticlePipeline, ParticleVertex};
+pub use self::player_rendering::{PlayerMesh, PlayerPipeline};
 pub use self::screenshot::{Screenshot, ScreenshotError};
 pub use self::selection::SelectionPipeline;
 pub use self::shadow::ShadowMap;

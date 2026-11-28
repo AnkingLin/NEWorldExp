@@ -64,7 +64,7 @@ impl WorldSelectScreen {
         i18n: Arc<Mutex<I18n>>,
         actions: Arc<WorldActionQueue>,
     ) -> Self {
-        let entries = World::list_at(&worlds_root);
+        let entries = Self::playable_worlds(&worlds_root);
         Self {
             worlds_root,
             i18n,
@@ -74,8 +74,18 @@ impl WorldSelectScreen {
         }
     }
 
+    /// Client-side multiplayer caches live under the worlds root too but
+    /// are throwaway replicas of a host's world; they must not appear in
+    /// (or be selectable from) the singleplayer list.
+    fn playable_worlds(root: &std::path::Path) -> Vec<String> {
+        World::list_at(root)
+            .into_iter()
+            .filter(|name| !name.starts_with(crate::core::net::CLIENT_WORLD_PREFIX))
+            .collect()
+    }
+
     fn refresh(&mut self) {
-        self.entries = World::list_at(&self.worlds_root);
+        self.entries = Self::playable_worlds(&self.worlds_root);
         if !self.entries.iter().any(|n| n == &self.selected) {
             self.selected.clear();
         }

@@ -41,6 +41,12 @@ pub struct Config {
     /// Defaults to light because the menu screens sit on top of the bright
     /// sky-cube panorama where dark widget chrome blends in poorly.
     pub dark_theme: bool,
+    /// Display name announced to other players when hosting / joining.
+    pub player_name: String,
+    /// Last server address typed on the multiplayer screen.
+    pub mp_address: String,
+    /// TCP port "Open to LAN" listens on (0 = OS-assigned ephemeral port).
+    pub mp_port: u16,
 }
 
 impl Default for Config {
@@ -62,6 +68,9 @@ impl Default for Config {
             vertical_sync: false,
             ui_scale: 1.0,
             dark_theme: false,
+            player_name: "Player".to_owned(),
+            mp_address: "127.0.0.1".to_owned(),
+            mp_port: crate::core::net::DEFAULT_PORT,
         }
     }
 }

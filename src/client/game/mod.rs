@@ -37,6 +37,7 @@ pub mod base_blocks;
 pub mod camera;
 pub mod hud;
 pub mod inventory;
+pub mod net;
 pub mod raycast;
 
 use std::collections::{BinaryHeap, HashMap, HashSet};
@@ -52,8 +53,8 @@ use crate::client::render::chunk_rendering::{ChunkMesh, ChunkPipeline};
 use crate::client::render::{
     CompositionFeatures, CompositionPipeline, DebugShadowPipeline, FrameUniforms, GBuffer,
     MeshInput, MeshOptions, MeshPipeline, PADDED_SIZE, PADDED_VOLUME, ParticleMesh,
-    ParticlePipeline, SelectionPipeline, ShadowMap, ShadowPipeline, UnderwaterPipeline,
-    UniformBuffer, mat4_to_array, padded_index,
+    ParticlePipeline, PlayerMesh, PlayerPipeline, SelectionPipeline, ShadowMap, ShadowPipeline,
+    UnderwaterPipeline, UniformBuffer, mat4_to_array, padded_index,
 };
 use crate::core::blocks::{BlockData, BlockFaceMapping, BlockId, BlockRegistry, BlockState};
 use crate::core::game::base_blocks::{BaseBlocks, register_base_blocks};
@@ -86,6 +87,7 @@ impl PartialOrd for ByDist {
 }
 
 pub use camera::Camera;
+pub use net::{NetState, RemotePlayerView};
 pub use raycast::{Hit, RAYCAST_MAX};
 
 /// Half-extent of the player-collision rejection box used by `try_place`.
@@ -238,6 +240,10 @@ pub struct Game {
     pub particles: ParticleSystem,
     pub particle_mesh: ParticleMesh,
     pub particle_pipeline: ParticlePipeline,
+    /// Forward pass for remote-player avatars (one instanced box body per
+    /// other player in the LAN session). Empty in singleplayer.
+    pub player_mesh: PlayerMesh,
+    pub player_pipeline: PlayerPipeline,
     /// Wireframe outline for the currently-selected block. Drawn as a real
     /// 3-D pass against the world depth buffer, so solid geometry occludes
     /// it correctly and UI elements (egui) sit on top.
@@ -308,6 +314,13 @@ pub struct Game {
     /// the change handler also drops every cached `ChunkMesh` and re-marks
     /// the loaded set dirty so the next pump rebuilds with the new options.
     mesh_options: MeshOptions,
+    /// Live LAN multiplayer session. `None` in singleplayer; see
+    /// [`crate::client::game::net`] for the host/client pumps.
+    pub net: Option<NetState>,
+    /// View-projection matrix captured by the last
+    /// [`Self::write_frame_uniforms`]. The HUD projects remote-player
+    /// nametags with it.
+    pub last_view_proj: [[f32; 4]; 4],
 }
 
 impl Game {
@@ -435,6 +448,12 @@ impl Game {
             GBuffer::DEPTH_FORMAT,
             frame_uniforms,
         );
+        let player_pipeline = PlayerPipeline::new(
+            device,
+            surface_format,
+            GBuffer::DEPTH_FORMAT,
+            frame_uniforms,
+        );
         // Resolve the water atlas layer once at world creation. `face(0)` is
         // the top-face texture index — same as the C++ reference. Falls back
         // to layer 0 if `base_blocks.water` somehow isn't registered (only
@@ -490,6 +509,8 @@ impl Game {
             particles,
             particle_mesh,
             particle_pipeline,
+            player_mesh: PlayerMesh::default(),
+            player_pipeline,
             selection_pipeline,
             underwater_pipeline,
             sun_dir: time_of_day(0),
@@ -518,6 +539,13 @@ impl Game {
                 grass_id: base_blocks.grass,
                 ..MeshOptions::default()
             },
+            net: None,
+            last_view_proj: [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
         })
     }
 
@@ -665,6 +693,10 @@ impl Game {
         inventory_open: bool,
         paused: bool,
     ) {
+        // Multiplayer pump runs even while paused / in a menu so peers
+        // keep moving and connections stay alive behind the overlay.
+        self.poll_net(dt);
+
         let ui_modal = chat_open || inventory_open || paused;
         // Particle physics — gravity / drag / lifetime. Field-disjoint
         // borrow so the simulation can read world blocks via BlockView.
@@ -883,7 +915,7 @@ impl Game {
             }
             let d = *cc - player_chunk;
             let dist = d.x * d.x + d.y * d.y + d.z * d.z;
-            if heap.len() == 0 || dist < heap.peek().unwrap().dist {
+            if heap.is_empty() || dist < heap.peek().unwrap().dist {
                 heap.push(ByDist { dist, coord: *cc });
                 if heap.len() > MAX_MESH_DISPATCHES_PER_FRAME {
                     heap.pop();
@@ -1079,6 +1111,8 @@ impl Game {
         let view = self.camera.view_matrix();
         let proj = self.camera.proj_matrix(aspect);
         let view_proj = proj * view;
+        // Cache the matrix for the HUD's remote-player nametag projection.
+        self.last_view_proj = mat4_to_array(view_proj);
         // Refresh the cached frustum — `record_world_pass` reads it to
         // cull `chunk_meshes` before each per-pass draw loop.
         self.camera_frustum = Frustumf::from_mvp(&view_proj);
@@ -1370,6 +1404,11 @@ impl Game {
         self.particle_mesh
             .rebuild(device, self.particles.particles(), self.tick_alpha);
 
+        // Remote-player avatars — one instanced box body per other player.
+        // Rebuild is a no-op allocation-wise when the session is empty.
+        let remote_players = self.remote_player_views();
+        self.player_mesh.rebuild(device, &remote_players);
+
         // Pre-cull `chunk_meshes` once per frame — every per-pass loop
         // below iterates the filtered slices instead of the full map.
         // Frustum culling alone typically drops 70-80% of recorded draws
@@ -1478,6 +1517,10 @@ impl Game {
 
             self.particle_pipeline
                 .render(&mut pass, &self.particle_mesh);
+            // Remote players sit between particles and the selection
+            // wireframe: opaque bodies with depth writes, so the wireframe
+            // and later overlays depth-test against them naturally.
+            self.player_pipeline.render(&mut pass, &self.player_mesh);
             // Selection wireframe rides the same depth buffer so terrain
             // occludes it correctly. Pre-underwater so the water tint
             // layers over it the same way the standalone selection
@@ -1526,7 +1569,12 @@ impl Game {
                 self.push_chat(s);
             }
         } else {
-            self.push_chat(line);
+            // Plain chat: in a live session it is published to the other
+            // players and echoed with the sender's name; otherwise it is
+            // the classic local echo.
+            if !self.submit_multiplayer_chat(line.clone()) {
+                self.push_chat(line);
+            }
         }
     }
 
@@ -1583,6 +1631,9 @@ impl Game {
             BlockId::default(),
             true,
         );
+        // Replicate the break to the other players (clients ask the host,
+        // the host broadcasts to clients).
+        self.note_local_block_edit(hit.coord, BlockId::default(), 0);
 
         // Drop the broken block into the player's inventory. `add_item`
         // returns false if the inventory is completely full of incompatible
@@ -1669,6 +1720,8 @@ impl Game {
             placed_state,
             true,
         );
+        // Replicate the placement (host broadcasts / client requests).
+        self.note_local_block_edit(target, placed_id, placed_state.get());
 
         // Consume one item from the hotbar in survival. Creative mode
         // leaves the stack untouched: the catalogue is infinite anyway and

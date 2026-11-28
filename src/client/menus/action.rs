@@ -15,6 +15,44 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+use crate::core::net::{NetClient, Welcome};
+
+/// A client connection that finished the server handshake and is waiting
+/// for the app to build a multiplayer `Game` around it.
+pub struct PendingJoin {
+    pub client: NetClient,
+    pub welcome: Welcome,
+}
+
+/// Single-slot handoff between [`MultiplayerScreen`] (writer) and the app
+/// (reader). A `NetClient` isn't `Clone`, so it can't travel inside
+/// [`WorldAction`]; the screen parks it here and submits
+/// [`WorldAction::JoinClient`] as the wake-up call.
+#[derive(Default)]
+pub struct PendingJoinQueue {
+    pending: Mutex<Option<PendingJoin>>,
+}
+
+impl PendingJoinQueue {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    /// Park `join`, replacing anything still pending (the old client is
+    /// dropped, closing its socket).
+    pub fn submit(&self, join: PendingJoin) {
+        *self.pending.lock().expect("pending join queue poisoned") = Some(join);
+    }
+
+    /// Take the pending join, if any.
+    pub fn take(&self) -> Option<PendingJoin> {
+        self.pending
+            .lock()
+            .expect("pending join queue poisoned")
+            .take()
+    }
+}
+
 /// A request from the UI that needs the [`crate::app::App`] to do something
 /// with the world lifecycle (which the UI layer can't do on its own).
 #[derive(Debug, Clone)]
@@ -26,6 +64,9 @@ pub enum WorldAction {
     LeaveToTitle,
     /// Permanently delete the on-disk world named `name`.
     Delete { name: String },
+    /// A client connection is parked in the app's [`PendingJoinQueue`];
+    /// build a client `Game` from it and enter the world.
+    JoinClient,
 }
 
 /// Single-slot mailbox shared between the screens (writers) and the app

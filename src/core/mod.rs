@@ -5,4 +5,5 @@
 pub mod blocks;
 pub mod game;
 pub mod math;
+pub mod net;
 pub mod world;

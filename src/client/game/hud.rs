@@ -35,6 +35,22 @@ pub struct HudFrame<'a> {
     pub show_shadow_map: bool,
     pub backend: &'a str,
     pub chat_history: &'a [&'a str],
+    /// Column-major view-projection from the last rendered frame. Used to
+    /// pin nametags over remote players' heads.
+    pub view_proj: [[f32; 4]; 4],
+    /// Other players in the session (empty in singleplayer).
+    pub remote_players: &'a [crate::client::game::net::RemotePlayerView],
+    /// Multiplayer panel contents (localized by the game screen).
+    pub net_panel: Option<&'a NetPanel>,
+}
+
+/// Localized text for the top-right multiplayer status panel.
+#[derive(Debug, Clone, Default)]
+pub struct NetPanel {
+    pub title: String,
+    pub address: String,
+    /// Player names, self first.
+    pub players: Vec<String>,
 }
 
 /// In-game HUD state.
@@ -108,7 +124,9 @@ impl Hud {
         // here so the inverted-color `+` stays above world overlays
         // without z-fighting against UI panels.
         self.render_debug_panel(ctx, frame);
+        self.render_net_panel(ctx, frame.net_panel);
         Self::render_chat_history(ctx, frame.chat_history);
+        Self::render_nametags(ctx, frame.view_proj, frame.remote_players);
 
         if self.chat_open {
             self.render_chat(ctx);
@@ -212,6 +230,77 @@ impl Hud {
             });
     }
 
+    /// Top-right multiplayer status: session state, shareable address,
+    /// and the roster. Hidden in singleplayer (`None`).
+    fn render_net_panel(&self, ctx: &egui::Context, panel: Option<&NetPanel>) {
+        let Some(panel) = panel else {
+            return;
+        };
+        egui::Area::new("net_panel".into())
+            .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-8.0, 8.0))
+            .interactable(false)
+            .show(ctx, |ui| {
+                let frame = egui::Frame::NONE
+                    .inner_margin(6.0)
+                    .fill(egui::Color32::from_black_alpha(140));
+                frame.show(ui, |ui| {
+                    let line = |ui: &mut egui::Ui, s: &str, color: egui::Color32| {
+                        let rich = egui::RichText::new(s).color(color);
+                        let label = egui::Label::new(rich).wrap_mode(egui::TextWrapMode::Extend);
+                        ui.add(label);
+                    };
+                    line(ui, &panel.title, egui::Color32::from_rgb(140, 220, 255));
+                    line(ui, &panel.address, egui::Color32::from_gray(235));
+                    if !panel.players.is_empty() {
+                        line(ui, &panel.players.join(", "), egui::Color32::from_gray(200));
+                    }
+                });
+            });
+    }
+
+    /// Draw a name over every remote player. Text is painted on the
+    /// foreground layer so it is never occluded by egui panels; the world
+    /// itself can still hide a body, and a tag on a hidden body is a
+    /// deliberate "you can see their name" choice for v1.
+    fn render_nametags(
+        ctx: &egui::Context,
+        view_proj: [[f32; 4]; 4],
+        players: &[crate::client::game::net::RemotePlayerView],
+    ) {
+        if players.is_empty() {
+            return;
+        }
+        let screen = ctx.content_rect();
+        if screen.width() <= 0.0 || screen.height() <= 0.0 {
+            return;
+        }
+        let painter = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::new("remote_nametags"),
+        ));
+        let style = ctx.global_style();
+        let font = egui::TextStyle::Body.resolve(&style);
+        for player in players {
+            // Anchor above the 1.8-block-tall body.
+            let anchor = [
+                player.pos[0] as f32,
+                player.pos[1] as f32 + 2.05,
+                player.pos[2] as f32,
+            ];
+            let Some(pos) = project_point(&view_proj, anchor, screen) else {
+                continue;
+            };
+            crate::client::ui::theme::text_with_shadow(
+                &painter,
+                pos,
+                egui::Align2::CENTER_BOTTOM,
+                &player.name,
+                font.clone(),
+                egui::Color32::WHITE,
+            );
+        }
+    }
+
     /// Recent chat lines, drawn as a translucent panel above the chat bar.
     /// Wrap mode is forced to `Extend` so the panel sizes to the *longest*
     /// line. egui's default heuristic measures each label against the
@@ -284,5 +373,76 @@ impl Hud {
             self.chat_input.clear();
             self.chat_open = false;
         }
+    }
+}
+
+/// Project a world-space point to screen pixels using a column-major
+/// view-projection matrix (`[[column]; 4]`, matching
+/// [`crate::client::render::mat4_to_array`]). Returns `None` for points
+/// behind the camera or outside the viewport so nametags never bunch up
+/// at the screen edges.
+fn project_point(
+    view_proj: &[[f32; 4]; 4],
+    point: [f32; 3],
+    screen: egui::Rect,
+) -> Option<egui::Pos2> {
+    let m = view_proj;
+    let clip = [
+        m[0][0] * point[0] + m[1][0] * point[1] + m[2][0] * point[2] + m[3][0],
+        m[0][1] * point[0] + m[1][1] * point[1] + m[2][1] * point[2] + m[3][1],
+        m[0][2] * point[0] + m[1][2] * point[1] + m[2][2] * point[2] + m[3][2],
+        m[0][3] * point[0] + m[1][3] * point[1] + m[2][3] * point[2] + m[3][3],
+    ];
+    if clip[3] <= 1e-6 {
+        return None;
+    }
+    let ndc_x = clip[0] / clip[3];
+    let ndc_y = clip[1] / clip[3];
+    if !(-1.0..=1.0).contains(&ndc_x) || !(-1.0..=1.0).contains(&ndc_y) {
+        return None;
+    }
+    Some(egui::pos2(
+        screen.left() + (ndc_x * 0.5 + 0.5) * screen.width(),
+        screen.top() + (0.5 - ndc_y * 0.5) * screen.height(),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn identity() -> [[f32; 4]; 4] {
+        [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ]
+    }
+
+    #[test]
+    fn project_point_identity_is_screen_centre_at_origin() {
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
+        let p = project_point(&identity(), [0.0, 0.0, 0.0], screen).expect("in front");
+        assert!((p.x - 400.0).abs() < 1e-4);
+        assert!((p.y - 300.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn project_point_offsets_in_ndc() {
+        let screen = egui::Rect::from_min_size(egui::pos2(100.0, 50.0), egui::vec2(400.0, 200.0));
+        // identity: NDC +0.5 x → 75 % across, NDC +0.5 y → 25 % down.
+        let p = project_point(&identity(), [0.5, 0.5, 0.0], screen).expect("in front");
+        assert!((p.x - (100.0 + 0.75 * 400.0)).abs() < 1e-4);
+        assert!((p.y - (50.0 + 0.25 * 200.0)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn project_point_rejects_behind_camera_and_out_of_bounds() {
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
+        let mut behind = identity();
+        behind[3][3] = -1.0;
+        assert!(project_point(&behind, [0.0, 0.0, 0.0], screen).is_none());
+        assert!(project_point(&identity(), [2.0, 0.0, 0.0], screen).is_none());
     }
 }

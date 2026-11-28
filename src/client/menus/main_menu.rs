@@ -14,11 +14,11 @@ use std::sync::{Arc, Mutex};
 
 use egui::{Align2, Context, TextureId};
 
-use super::action::WorldActionQueue;
+use super::action::{PendingJoinQueue, WorldActionQueue};
 use super::screen::{Screen, Transition};
 use super::{
     MENU_BUTTON_WIDTH, MENU_COL_SPACING, MENU_CTA_HEIGHT, MENU_MAX_WIDTH, MENU_PADDING,
-    MENU_ROW_HEIGHT, MENU_ROW_SPACING, OptionsScreen, WorldSelectScreen, t,
+    MENU_ROW_HEIGHT, MENU_ROW_SPACING, MultiplayerScreen, OptionsScreen, WorldSelectScreen, t,
 };
 use crate::client::ui::theme;
 use crate::config::Config;
@@ -51,6 +51,10 @@ pub struct TitleScreen {
     /// Mailbox for cross-screen world-lifecycle requests (open / leave /
     /// delete). The world-select screen sends `Enter`; the app drains.
     actions: Arc<WorldActionQueue>,
+    /// Handoff slot for a completed multiplayer handshake. The
+    /// multiplayer screen parks the connected client here and the app
+    /// builds the game around it.
+    joins: Arc<PendingJoinQueue>,
     /// `egui::TextureId` for the rendered `assets/textures/ui/title.png`.
     /// Painted by an [`Image`] widget on the banner row.
     title_icon: TextureId,
@@ -65,6 +69,7 @@ impl TitleScreen {
         i18n: Arc<Mutex<I18n>>,
         worlds_root: PathBuf,
         actions: Arc<WorldActionQueue>,
+        joins: Arc<PendingJoinQueue>,
         title_icon: TextureId,
         title_icon_size: (u32, u32),
     ) -> Self {
@@ -73,6 +78,7 @@ impl TitleScreen {
             i18n,
             worlds_root,
             actions,
+            joins,
             title_icon,
             title_icon_size,
         }
@@ -86,11 +92,13 @@ impl Screen for TitleScreen {
 
     fn show(&mut self, ctx: &Context) -> Transition {
         let start_label = t(&self.i18n, "NEWorld.main.start");
+        let multiplayer_label = t(&self.i18n, "NEWorld.main.multiplayer");
         let options_label = t(&self.i18n, "NEWorld.main.options");
         let exit_label = t(&self.i18n, "NEWorld.main.exit");
         let help_label = t(&self.i18n, "NEWorld.main.help");
 
         let mut start_clicked = false;
+        let mut multiplayer_clicked = false;
         let mut options_clicked = false;
         let mut exit_clicked = false;
 
@@ -119,6 +127,17 @@ impl Screen for TitleScreen {
                     Button::new(&start_label)
                         .primary()
                         .clicked(&mut start_clicked),
+                )),
+            ))),
+            (FlexItem::new(Spacer::height(MENU_ROW_SPACING))),
+            (FlexItem::new(Sizer::height(
+                MENU_ROW_HEIGHT,
+                Aligned::center(Sizer::new(
+                    MENU_BUTTON_WIDTH,
+                    MENU_ROW_HEIGHT,
+                    Button::new(&multiplayer_label)
+                        .chevron()
+                        .clicked(&mut multiplayer_clicked),
                 )),
             ))),
             (FlexItem::new(Spacer::height(MENU_ROW_SPACING))),
@@ -191,6 +210,13 @@ impl Screen for TitleScreen {
                 self.worlds_root.clone(),
                 Arc::clone(&self.i18n),
                 Arc::clone(&self.actions),
+            )))
+        } else if multiplayer_clicked {
+            Transition::Push(Box::new(MultiplayerScreen::new(
+                Arc::clone(&self.config),
+                Arc::clone(&self.i18n),
+                Arc::clone(&self.actions),
+                Arc::clone(&self.joins),
             )))
         } else if options_clicked {
             Transition::Push(Box::new(OptionsScreen::new(

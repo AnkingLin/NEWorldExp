@@ -194,7 +194,12 @@ pub fn padded_bytes_per_row(width: u32) -> u32 {
 fn swizzle_bgra_to_rgba(bgra: &[u8], rgba: &mut [u8]) {
     debug_assert_eq!(bgra.len(), rgba.len());
     debug_assert!(bgra.len().is_multiple_of(4));
-    for (src, dst) in bgra.chunks_exact(4).zip(rgba.chunks_exact_mut(4)) {
+    for (src, dst) in bgra
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(rgba.as_chunks_mut::<4>().0.iter_mut())
+    {
         dst[0] = src[2];
         dst[1] = src[1];
         dst[2] = src[0];
